@@ -150,10 +150,23 @@ describe('stringification and token pasting', () => {
     expect(out.trim()).toBe('int y = 4;');
   });
 
-  it('leaves a # that is not followed by a parameter alone', () => {
-    expect(preprocess('#define HASH(x) # y\nint a = HASH(1);').trim()).toBe(
-      'int a = # y;'
-    );
+  it('defines nothing from a # that is not followed by a parameter', () => {
+    // gcc refuses the definition, so the call is left as it was written.
+    const processed = preprocessSource('#define HASH(x) # y\nint a = HASH(1);');
+    expect(processed.code.trim()).toBe('int a = HASH(1);');
+    expect(processed.errors).toEqual([
+      {
+        line: 1,
+        column: 0,
+        message: "'#' is not followed by a macro parameter",
+      },
+    ]);
+  });
+
+  it('keeps a # in an object-like macro, where it is only a token', () => {
+    const processed = preprocessSource('#define HASH # y\nHASH');
+    expect(processed.code.trim()).toBe('# y');
+    expect(processed.errors).toEqual([]);
   });
 });
 
@@ -203,9 +216,34 @@ describe('variadic macros', () => {
     expect(out.trim()).toBe('g();');
   });
 
+  it('reads empty parentheses as one empty argument', () => {
+    // 6.10.3p4 counts an argument of no tokens, so `LOG()` names `fmt`.
+    const processed = preprocessSource(
+      '#define LOG(fmt, ...) printf(fmt)\nLOG();'
+    );
+    expect(processed.code.trim()).toBe('printf();');
+    expect(processed.errors).toEqual([]);
+  });
+
   it('rejects too few arguments for the named parameters', () => {
-    const out = preprocess('#define LOG(fmt, ...) printf(fmt)\nLOG();');
-    expect(out.trim()).toBe('LOG();');
+    const processed = preprocessSource(
+      '#define LOG(tag, fmt, ...) printf(tag fmt)\nLOG("a");'
+    );
+    expect(processed.code.trim()).toBe('LOG("a");');
+    expect(processed.errors).toEqual([
+      {
+        line: 2,
+        column: 0,
+        message: 'macro "LOG" requires 3 arguments, but only 1 given',
+      },
+    ]);
+  });
+
+  it("names the variable part the way gcc's `args...` does", () => {
+    const out = preprocess(
+      '#define LOG(fmt, args...) printf(fmt, args)\nLOG("%d %d", 1, 2);'
+    );
+    expect(out.trim()).toBe('printf("%d %d", 1, 2);');
   });
 });
 
@@ -636,10 +674,11 @@ describe('edge cases and malformed input', () => {
     );
   });
 
-  it('leaves a macro call that is split across lines alone', () => {
-    // The expander works line by line so that positions stay meaningful.
+  it('expands a macro call that is split across lines', () => {
+    // Where the call starts, with what follows its `)` left on its own line
+    // and in its own column, so every later position is still the source's.
     const out = preprocess('#define ADD(a,b) ((a)+(b))\nint y = ADD(1,\n2);');
-    expect(out.trim()).toBe('int y = ADD(1,\n2);');
+    expect(out).toBe('\nint y = ((1)+(2))\n  ;');
   });
 
   it('survives #endif without a matching #if', () => {

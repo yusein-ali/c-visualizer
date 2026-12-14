@@ -42,6 +42,7 @@ import {
 import { Expansion } from './Expansion';
 import { enumeratorDeclarations, outline, typeDeclarations } from './outline';
 import { preprocessSource } from './preprocess';
+import type { DirectiveWarning, PreprocessorUnit } from './preprocess';
 import { RuntimeRecordTypes } from './RecordTable';
 import {
   annotateRuntimeFunctions,
@@ -69,8 +70,14 @@ interface PreparedSource {
   code: string;
   /** What the compiler refuses that no grammar can see: a repeated enumerator. */
   declarationErrors: SyntaxErrorData[];
-  /** The `#error` directives in groups the preprocessor kept. */
+  /**
+   * What the preprocessor refuses the program for: an `#error` in a group
+   * it kept, a conditional nobody closed, a macro called with the wrong
+   * number of arguments.
+   */
   directiveErrors: SyntaxErrorData[];
+  /** What it says and translates anyway: a `#warning`, a macro redefined. */
+  directiveWarnings: DirectiveWarning[];
   /** The same source, rewritten only as far as the syntax check needs. */
   checkCode: string;
   expansions: Expansion[];
@@ -78,6 +85,16 @@ interface PreparedSource {
   declarationSpecifiers: DeclarationSpecifiers;
   functionPointers: FunctionPointerTable;
   enumConstants: Enumerator[];
+}
+
+/**
+ * Where the two texts `analyze` reads came from: the file in front of the
+ * reader, and the program its files are composed into. See
+ * `PreprocessorUnit` for what the preprocessor needs them for.
+ */
+export interface SourceUnits {
+  local?: PreprocessorUnit;
+  linked?: PreprocessorUnit;
 }
 
 /** All source facts produced by one parser activation. */
@@ -305,8 +322,16 @@ export class PlivetCPP14Interpreter extends Interpreter {
    * Parse the active file and the executable program without repeating either
    * tree construction for errors, teaching rules, linker rules and tooltips.
    */
-  analyze(code: string, linkedCode: string = code): SourceAnalysis {
-    const local = this.analyzeSource(code);
+  analyze(
+    code: string,
+    linkedCode: string = code,
+    units: SourceUnits = {}
+  ): SourceAnalysis {
+    const local = this.analyzeSource(
+      code,
+      true,
+      linkedCode === code ? (units.linked ?? units.local) : units.local
+    );
     if (linkedCode === code) {
       if (local.parsed.tree !== null) {
         this.analyzedExecution = { code, tree: local.parsed.tree };
@@ -326,7 +351,7 @@ export class PlivetCPP14Interpreter extends Interpreter {
       };
     }
 
-    const program = this.analyzeSource(linkedCode, false);
+    const program = this.analyzeSource(linkedCode, false, units.linked);
     if (program.parsed.tree !== null) {
       this.analyzedExecution = { code: linkedCode, tree: program.parsed.tree };
     }
@@ -360,7 +385,8 @@ export class PlivetCPP14Interpreter extends Interpreter {
 
   private analyzeSource(
     code: string,
-    teaching: boolean = true
+    teaching: boolean = true,
+    unit?: PreprocessorUnit
   ): {
     prepared: PreparedSource;
     parsed: ParsedSource;
@@ -368,7 +394,7 @@ export class PlivetCPP14Interpreter extends Interpreter {
     constructs: Construct[];
     teachingLints: LintDiagnostic[];
   } {
-    const prepared = this.prepare(code);
+    const prepared = this.prepare(code, unit);
     const check = jscppCheck(prepared.checkCode, code);
     const parsed = this.plivetMapper.analyze(
       omitEmptyDeclarations(prepared.code, check.warnings)
@@ -387,9 +413,9 @@ export class PlivetCPP14Interpreter extends Interpreter {
           : this.constructsFrom(parsed.tree, prepared),
       teachingLints:
         teaching && errors.length === 0 && parsed.tree !== null
-          ? warningLints(check.warnings).concat(
-              teachingDiagnostics(parsed.tree, code)
-            )
+          ? directiveLints(prepared.directiveWarnings)
+              .concat(warningLints(check.warnings))
+              .concat(teachingDiagnostics(parsed.tree, code))
           : [],
     };
   }
@@ -553,8 +579,8 @@ export class PlivetCPP14Interpreter extends Interpreter {
     // The grammar's own warnings first: they are read from a source the later
     // rewrites have not been over, so they survive where a tree rule could
     // not - unicoen drops `int volatile register;` to a positionless `UniExpr`.
-    const warnings = warningLints(
-      jscppCheck(prepared.checkCode, code).warnings
+    const warnings = directiveLints(prepared.directiveWarnings).concat(
+      warningLints(jscppCheck(prepared.checkCode, code).warnings)
     );
     try {
       return warnings.concat(
@@ -595,10 +621,10 @@ export class PlivetCPP14Interpreter extends Interpreter {
   }
 
   /**
-   * Everything that refuses the program: an `#error` the preprocessor kept,
-   * which comes first and is said whatever else is wrong, as gcc says it;
-   * then the parse's errors, or when it has none, the declarations C does
-   * not allow.
+   * Everything that refuses the program: what the preprocessor refused it
+   * for, an `#error` it kept or a directive it could not read, which comes
+   * first and is said whatever else is wrong, as gcc says it; then the
+   * parse's errors, or when it has none, the declarations C does not allow.
    */
   private compileErrors(
     prepared: PreparedSource,
@@ -610,8 +636,8 @@ export class PlivetCPP14Interpreter extends Interpreter {
   }
 
   /** Runs every source pass once and gives the engine fresh record metadata. */
-  private prepare(code: string): PreparedSource {
-    const expanded = preprocessSource(code);
+  private prepare(code: string, unit?: PreprocessorUnit): PreparedSource {
+    const expanded = preprocessSource(code, unit);
     const pointerObjects = arrayPointerObjects(
       arrayPointerParameters(
         joinAdjacentStrings(hexFloatLiterals(withoutNoreturn(expanded.code)))
@@ -706,6 +732,7 @@ export class PlivetCPP14Interpreter extends Interpreter {
       directiveErrors: expanded.errors.map(
         (error) => new SyntaxErrorData(error.line, error.column, error.message)
       ),
+      directiveWarnings: expanded.warnings,
       declarationErrors: enumTable
         .redeclarations()
         .map(
@@ -741,6 +768,22 @@ export class PlivetCPP14Interpreter extends Interpreter {
       enumConstants: enumTable.declaredConstants(),
     };
   }
+}
+
+/**
+ * What the preprocessor warned about, as the editor's lint panel reads it:
+ * the directive it is about, from its `#` to its end.
+ */
+function directiveLints(warnings: DirectiveWarning[]): LintDiagnostic[] {
+  return warnings.map((warning) => ({
+    rule: warning.rule,
+    severity: 'warning' as const,
+    message: warning.message,
+    line: warning.line,
+    column: warning.column,
+    endLine: warning.line,
+    endColumn: warning.column + warning.length,
+  }));
 }
 
 /**

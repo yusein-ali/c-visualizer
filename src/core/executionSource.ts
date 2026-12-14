@@ -85,6 +85,15 @@ export class ExecutionSource {
     this.segments = segments;
   }
 
+  /**
+   * The files the unit is made of, in order, with the line each starts on.
+   * The preprocessor reads them one at a time: a conditional ends with the
+   * file that opened it.
+   */
+  get files(): readonly { path: string; firstLine: number }[] {
+    return this.segments;
+  }
+
   /** Translate an interpreter range to one source tab. */
   locate(range: CodeRangeModel | null): SourceLocation | null {
     if (range === null) {

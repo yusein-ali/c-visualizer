@@ -41,13 +41,16 @@ table.
 ## How a missing function fails
 
 `#include <string.h>` is accepted and dropped (`preprocess.ts`), because
-headers are not read. A call to a name nothing registers passes the syntax
-check. It fails at run time, on the line of the call, with the runtime
-diagnostic `invalid-statement`: "This statement could not be executed." The
-message names neither the function nor the reason. `LinkerCheck` deliberately
-does not flag calls to names the source never declares, because every library
-call looks like that from the tree. So the editor gives no warning before the
-run. The only hint is that completion does not offer the name.
+headers are not read. Only the name is checked: a header that is neither one
+of the C11 standard library's nor a file of the program is refused with
+gcc's `nosuch.h: No such file or directory`. A call to a name nothing
+registers passes the syntax check. It fails at run time, on the line of the
+call, with the runtime diagnostic `invalid-statement`: "This statement could
+not be executed." The message names neither the function nor the reason.
+`LinkerCheck` deliberately does not flag calls to names the source never
+declares, because every library call looks like that from the tree. So the
+editor gives no warning before the run. The only hint is that completion
+does not offer the name.
 
 Course material is now checked at build time. Course-lint rule 9
 (`_sphinx_extensions/course-lint`) reports any call in a visualized block to a

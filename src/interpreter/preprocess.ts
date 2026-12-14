@@ -32,9 +32,18 @@
  * Variadic macros are supported, including the GNU `, ##__VA_ARGS__` idiom
  * that removes the comma when no variable arguments were passed.
  *
- * One limitation worth knowing: a macro call has to fit on one line. The
- * expander works line by line to keep positions meaningful, so `ADD(1,\n2)` is
- * left as written rather than expanded.
+ * A macro call may run over several lines, as `ADD(1,\n2)` does. Its expansion
+ * is written where the call starts, the lines it took are left blank, and
+ * what follows its `)` stays on its own line and in its own column.
+ *
+ * What a compiler refuses, this refuses, in gcc's words: an `#error`, a
+ * conditional that is not closed or was never opened, a directive that does
+ * not exist, a macro called with the wrong number of arguments, an `#if`
+ * that is not a constant expression, a `#define` that is not a definition,
+ * an `#include` of a file nobody has, a comment or a literal that never
+ * ends. They come back as `errors`. What gcc only warns about - `#warning`,
+ * a macro defined again as something else - comes back as `warnings`, and
+ * the program is translated regardless.
  *
  * Out of scope: __VA_OPT__, which is C++20 and C23 - the grammar behind this is
  * unicoen.ts's CPP14 parser, and the GNU comma idiom above is what the C++14
@@ -67,8 +76,25 @@ const normalizedPath = (path: string): string => {
   return segments.join('/');
 };
 
+/**
+ * Where the text being preprocessed came from, when it is more than a
+ * string: the files joined into it, and the files the program has.
+ *
+ * Both are what the text alone cannot say. A conditional or a comment ends
+ * with the file it is in, so the pass has to know where one file stops and
+ * the next begins; and what `#include "shelf.h"` names, if anything, depends
+ * on which files there are. Without a unit the text is one file, and a
+ * quoted `#include` is taken on trust.
+ */
+export interface PreprocessorUnit {
+  /** The files the text is made of, in order, and the 1-based line each starts on. */
+  segments: readonly { path: string; firstLine: number }[];
+  /** Every source the program has. */
+  files: readonly PreprocessorFile[];
+}
+
 const includedFile = (
-  files: PreprocessorFile[],
+  files: readonly PreprocessorFile[],
   includingPath: string,
   name: string
 ): PreprocessorFile | undefined => {
@@ -177,12 +203,17 @@ interface Macro {
   params: string[] | null;
   /** Declared with a trailing `...`, so extra arguments become __VA_ARGS__. */
   variadic: boolean;
+  /** What the extra arguments are called when it is not `__VA_ARGS__`: gcc's `args...`. */
+  variadicName?: string;
   body: string;
   /**
    * Line of the directive that defined it, for the editor's tooltip.
-   * Undefined for a macro the implementation predefines.
+   * Undefined for a macro the implementation predefines, and for one from a
+   * header that is read but is not part of the text.
    */
   definedAt?: number;
+  /** Defined by the implementation, not by any directive of the program's. */
+  predefined?: boolean;
 }
 
 /**
@@ -223,13 +254,112 @@ const PREDEFINED: Record<string, { params: string[] | null; body: string }> = {
 export const PREDEFINED_MACRO_NAMES: readonly string[] =
   Object.keys(PREDEFINED);
 
+/**
+ * The macros the language predefines (C11 6.10.8.1), which no header
+ * declares and the library table therefore does not list. Without them
+ * `#if __STDC_VERSION__ >= 199901L` compared zero and left its group out,
+ * and what the program then lacked was reported as something else.
+ */
+const STANDARD_MACROS: Record<string, string> = {
+  __STDC__: '1',
+  __STDC_HOSTED__: '1',
+  __STDC_VERSION__: '201112L',
+};
+
+/**
+ * The names the pass replaces itself, or the engine does (`__FILE__`),
+ * rather than from a definition - defined all the same, as `#ifdef` sees it.
+ */
+const BUILT_IN_NAMES: ReadonlySet<string> = new Set([
+  '__LINE__',
+  '__FILE__',
+  '__DATE__',
+  '__TIME__',
+]);
+
+/**
+ * The headers of the C11 standard library (7.1.2). Nobody has to supply
+ * one: the engine provides what it has of each whichever are named, so
+ * naming one is all an `#include` of it does.
+ */
+const STANDARD_HEADERS: ReadonlySet<string> = new Set([
+  'assert.h',
+  'complex.h',
+  'ctype.h',
+  'errno.h',
+  'fenv.h',
+  'float.h',
+  'inttypes.h',
+  'iso646.h',
+  'limits.h',
+  'locale.h',
+  'math.h',
+  'setjmp.h',
+  'signal.h',
+  'stdalign.h',
+  'stdarg.h',
+  'stdatomic.h',
+  'stdbool.h',
+  'stddef.h',
+  'stdint.h',
+  'stdio.h',
+  'stdlib.h',
+  'stdnoreturn.h',
+  'string.h',
+  'tgmath.h',
+  'threads.h',
+  'time.h',
+  'uchar.h',
+  'wchar.h',
+  'wctype.h',
+]);
+
+/**
+ * The directives C11 has (6.10), which is also what a misspelled one is
+ * compared against: `#defne` is answered with `did you mean #define?`.
+ * `elif` is before `else` because the first of two equally near wins, and
+ * `#elseif` is as near to both.
+ */
+const STANDARD_DIRECTIVES: readonly string[] = [
+  'define',
+  'include',
+  'endif',
+  'ifdef',
+  'if',
+  'elif',
+  'else',
+  'ifndef',
+  'undef',
+  'line',
+  'error',
+  'pragma',
+  'warning',
+];
+
+/**
+ * The directives that are dropped without a word: the two the standard has
+ * that change nothing here, and gcc's own, which it accepts.
+ */
+const DROPPED_DIRECTIVES: ReadonlySet<string> = new Set([
+  'pragma',
+  'line',
+  'include_next',
+  'import',
+  'ident',
+  'sccs',
+  'assert',
+  'unassert',
+]);
+
 const IDENT_START = /[A-Za-z_]/;
 const IDENT_CHAR = /[A-Za-z0-9_]/;
 
 /**
- * A directive that makes the program ill-formed: an `#error` in a group that
- * is kept (C11 6.10.5). `line` is one-based and `column` zero-based, at its
- * `#`; `message` is what gcc says, the directive as written.
+ * Something in the preprocessing that makes the program ill-formed, which a
+ * compiler refuses it for: an `#error` in a group that is kept (C11 6.10.5),
+ * an `#if` nobody closes, a macro given the wrong number of arguments.
+ * `line` is one-based and `column` zero-based - at the `#` of a directive,
+ * at the name of a macro being called; `message` is what gcc says.
  */
 export interface DirectiveError {
   line: number;
@@ -237,38 +367,134 @@ export interface DirectiveError {
   message: string;
 }
 
+/**
+ * What gcc says about a directive and translates the program anyway: a
+ * `#warning`, a macro defined a second time as something else, text after
+ * an `#endif`. The editor raises these as lint, so each names its rule and
+ * how much of the line it is about.
+ */
+export interface DirectiveWarning extends DirectiveError {
+  rule: string;
+  /** Characters of the line from `column`. */
+  length: number;
+}
+
 interface ConditionalFrame {
   active: boolean;
   taken: boolean;
   parentActive: boolean;
-  /** The directive that opened the frame, named in the editor's tooltip. */
+  /**
+   * The directive the group is in now - `#if`, then `#elif` or `#else` as
+   * each is read. Named in the editor's tooltip, and in what is said when
+   * the file ends before an `#endif`.
+   */
   directive: string;
+  /** Where the conditional began, which is where gcc reports it unterminated. */
+  line: number;
+  column: number;
 }
 
+/** What an `#if` has wrong with it, in gcc's words. */
+class ExpressionError extends Error {}
+
 class Preprocessor {
-  private macros = new Map<string, Macro>(
-    Object.entries(PREDEFINED).map(([name, { params, body }]) => [
+  private macros = new Map<string, Macro>([
+    ...Object.entries(PREDEFINED).map(
+      ([name, { params, body }]): [string, Macro] => [
+        name,
+        { params, variadic: false, body, predefined: true },
+      ]
+    ),
+    ...Object.entries(STANDARD_MACROS).map(([name, body]): [string, Macro] => [
       name,
-      { params, variadic: false, body },
-    ])
-  );
+      { params: null, variadic: false, body, predefined: true },
+    ]),
+  ]);
   private conditionals: ConditionalFrame[] = [];
   private inBlockComment = false;
+  /** Where the comment `inBlockComment` is about opened, to say it never closed. */
+  private commentAt = { line: 0, column: 0 };
+  /** The line above ended in a `\` inside a literal, which this line goes on with. */
+  private literalContinues = false;
   /**
    * What was replaced where, for the editor. Only top-level spans: a macro
    * inside another macro's body has no position in the source the user typed.
    */
   private expansions: Expansion[] = [];
   private errors: DirectiveError[] = [];
+  private warnings: DirectiveWarning[] = [];
+  /** Every source the program has, or null when nobody said. */
+  private files: readonly PreprocessorFile[] | null = null;
+  /** The files the text itself is made of, by normalized path. */
+  private ownPaths = new Set<string>();
+  /** The headers being read for their definitions, innermost last. */
+  private reading = new Set<string>();
+  /** The file being read, which a quoted `#include` is looked for beside. */
+  private path = '';
+  /**
+   * Where a macro's own trouble is reported: at the use being expanded, or
+   * at the directive whose operand it is in. A macro inside another's
+   * replacement list has no position of its own in the source.
+   */
+  private at = { line: 0, column: 0 };
+  /**
+   * Above zero while nothing found is to be said: while a macro is expanded
+   * only to describe it in a tooltip - `#define USE BAD(1)` uses nothing,
+   * and what is wrong with `BAD(1)` belongs to the line that does - and
+   * while a header is read for its definitions, whose own mistakes belong
+   * to the check of that header.
+   */
+  private silent = 0;
 
-  public run(code: string): {
+  public run(
+    code: string,
+    unit?: PreprocessorUnit
+  ): {
     code: string;
     expansions: Expansion[];
     errors: DirectiveError[];
+    warnings: DirectiveWarning[];
   } {
     const lines = code.split('\n');
     const out: string[] = [];
-    for (let i = 0; i < lines.length; i += 1) {
+    this.files = unit?.files ?? null;
+    const segments = unit?.segments ?? [];
+    this.ownPaths = new Set(
+      segments.map((segment) => normalizedPath(segment.path))
+    );
+    const files =
+      segments.length === 0 ? [{ path: '', firstLine: 1 }] : segments;
+    files.forEach((file, index) => {
+      const next = files[index + 1];
+      const from = index === 0 ? 0 : Math.min(file.firstLine - 1, lines.length);
+      const to =
+        typeof next === 'undefined'
+          ? lines.length
+          : Math.min(next.firstLine - 1, lines.length);
+      this.path = file.path;
+      this.runFile(lines, from, to, out);
+    });
+    // In the order a reader meets them: an `#if` nobody closed is only known
+    // at the end of its file, and is about a line near the top of it.
+    const inOrder = (a: DirectiveError, b: DirectiveError): number =>
+      a.line - b.line || a.column - b.column;
+    return {
+      code: out.join('\n'),
+      expansions: this.expansions,
+      errors: this.errors.sort(inOrder),
+      warnings: this.warnings.sort(inOrder),
+    };
+  }
+
+  /**
+   * One file of the unit, `lines[from]` up to `lines[to]`. Macros outlive
+   * it - a header's are what the files after it are written with - and
+   * nothing else does: a conditional and a comment end with their file
+   * (6.10p4 has a group begin and end in one), so neither can swallow the
+   * file after it, and neither can be closed from there.
+   */
+  private runFile(lines: string[], from: number, to: number, out: string[]) {
+    for (let i = from; i < to; i += 1) {
       const line = lines[i];
       if (!this.inBlockComment && this.isDirective(line)) {
         // Captured before the continuation loop: a `\` at the end of a
@@ -277,10 +503,31 @@ class Preprocessor {
         const startLine = i + 1;
         let directive = line;
         // Each swallowed line still has to leave a blank line behind.
-        while (/\\\s*$/.test(directive) && i + 1 < lines.length) {
+        while (/\\\s*$/.test(directive) && i + 1 < to) {
           directive = directive.replace(/\\\s*$/, ' ') + lines[i + 1];
           i += 1;
           out.push('');
+        }
+        // A comment is one space before any directive is read (5.1.1.2), so
+        // one this directive opens and a later line closes is part of it,
+        // and so is what follows the comment on that line.
+        let open = unclosedComment(directive);
+        const column =
+          open !== -1 && open < line.length
+            ? open
+            : Math.max(line.indexOf('#'), 0);
+        while (open !== -1 && i + 1 < to) {
+          const close = lines[i + 1].indexOf('*/');
+          directive =
+            directive.slice(0, open) +
+            (close === -1 ? '/*' : ' ' + lines[i + 1].slice(close + 2));
+          i += 1;
+          out.push('');
+          open = unclosedComment(directive);
+        }
+        if (open !== -1) {
+          this.fail(startLine, column, 'unterminated comment');
+          directive = directive.slice(0, open);
         }
         this.handleDirective(directive, startLine, line);
         out.push('');
@@ -300,13 +547,51 @@ class Preprocessor {
         out.push('');
         continue;
       }
-      out.push(this.expandLine(line, i + 1));
+      i = this.expandLines(lines, i, to, out);
     }
-    return {
-      code: out.join('\n'),
-      expansions: this.expansions,
-      errors: this.errors,
-    };
+    // Said where the conditional began, as gcc says it, and named for the
+    // group the file ended in: `unterminated #else`.
+    for (const frame of this.conditionals) {
+      this.fail(frame.line, frame.column, `unterminated ${frame.directive}`);
+    }
+    this.conditionals = [];
+    if (this.inBlockComment) {
+      this.fail(
+        this.commentAt.line,
+        this.commentAt.column,
+        'unterminated comment'
+      );
+      this.inBlockComment = false;
+    }
+    this.literalContinues = false;
+  }
+
+  /** Refuses the program. Said once, however often the same thing is found. */
+  private fail(line: number, column: number, message: string) {
+    if (
+      this.silent > 0 ||
+      this.errors.some(
+        (error) =>
+          error.line === line &&
+          error.column === column &&
+          error.message === message
+      )
+    ) {
+      return;
+    }
+    this.errors.push({ line, column, message });
+  }
+
+  private warn(
+    rule: string,
+    line: number,
+    column: number,
+    length: number,
+    message: string
+  ) {
+    if (this.silent === 0) {
+      this.warnings.push({ rule, line, column, length, message });
+    }
   }
 
   /** The directive whose branch is not being taken, for the tooltip. */
@@ -332,16 +617,25 @@ class Preprocessor {
     return true;
   }
 
+  /** Whether `#ifdef` and `defined` find the name defined. */
+  private isDefined(name: string): boolean {
+    return this.macros.has(name) || BUILT_IN_NAMES.has(name);
+  }
+
   private handleDirective(line: string, lineNumber: number, raw: string) {
     const activeBefore = this.isActive();
-    const text = line.replace(/^\s*#\s*/, '').trim();
+    const column = Math.max(raw.indexOf('#'), 0);
+    this.at = { line: lineNumber, column };
+    // Without its comments, as a compiler reads it: `#endif // DEBUG` ends a
+    // conditional and says nothing after it, and `#if LEVEL > 1 /* loud */`
+    // compares two numbers.
+    const text = stripComments(line.replace(/^\s*#\s*/, '')).trim();
     const match = /^([A-Za-z_][A-Za-z0-9_]*)\s*([\s\S]*)$/.exec(text);
     const keyword = match === null ? '' : match[1];
     const rest = match === null ? '' : match[2];
     // The editor marks the directive itself, so every branch below records what
     // this line did: the value a macro was given, or whether a branch is taken.
     const record = (detail: string, taken?: boolean, active = activeBefore) => {
-      const column = Math.max(raw.indexOf('#'), 0);
       this.expansions.push({
         kind: 'directive',
         line: lineNumber,
@@ -353,15 +647,30 @@ class Preprocessor {
         taken,
       });
     };
+    const fail = (message: string) => this.fail(lineNumber, column, message);
+    const warn = (rule: string, message: string) =>
+      this.warn(rule, lineNumber, column, raw.trim().length, message);
+    // What follows a directive that takes nothing more: `#endif DEBUG` was
+    // how a conditional was labelled before C89, and is a warning since.
+    const nothingAfter = (extra: string) => {
+      if (extra.trim() !== '') {
+        warn('extra-tokens', `extra tokens at end of #${keyword} directive`);
+      }
+    };
     const topFrame = () => this.conditionals[this.conditionals.length - 1];
 
     switch (keyword) {
       case 'define': {
-        if (!this.isActive()) {
+        if (!activeBefore) {
           record(rest);
           return;
         }
-        const name = this.defineMacro(rest, lineNumber);
+        const name = this.defineMacro(
+          rest,
+          lineNumber,
+          column,
+          raw.trim().length
+        );
         this.recordReferences(raw, lineNumber, name === null ? [] : [name]);
         const macro = name === null ? undefined : this.macros.get(name);
         record(
@@ -371,40 +680,72 @@ class Preprocessor {
                 macro.params === null
                   ? ''
                   : `(${macro.params
-                      .concat(macro.variadic ? ['...'] : [])
+                      .concat(
+                        macro.variadic ? [`${macro.variadicName ?? ''}...`] : []
+                      )
                       .join(', ')})`
               } = ${macro.body === '' ? '(empty)' : macro.body}`
         );
         return;
       }
       case 'undef': {
-        const name = rest.split(/\s/)[0];
-        if (this.isActive()) {
-          this.macros.delete(name);
+        if (activeBefore) {
+          const name = this.macroName(rest, keyword, lineNumber, column);
+          if (name !== null) {
+            this.macros.delete(name);
+            nothingAfter(rest.slice(name.length));
+          }
         }
-        record(name);
+        record(rest.split(/\s/)[0]);
         return;
       }
       case 'ifdef':
-        this.pushConditional(this.macros.has(rest.split(/\s/)[0]), '#ifdef');
+      case 'ifndef': {
+        // Read only where the group it is in is kept, which is as far as a
+        // compiler reads a skipped one: its name is not looked at there.
+        const name = activeBefore
+          ? this.macroName(rest, keyword, lineNumber, column)
+          : null;
+        // One that names nothing is skipped, whichever of the two it is.
+        this.pushConditional(
+          name !== null && this.isDefined(name) === (keyword === 'ifdef'),
+          `#${keyword}`,
+          lineNumber,
+          column
+        );
+        if (name !== null) {
+          nothingAfter(rest.slice(name.length));
+        }
         record(rest, this.isActive(), activeBefore);
         return;
-      case 'ifndef':
-        this.pushConditional(!this.macros.has(rest.split(/\s/)[0]), '#ifndef');
-        record(rest, this.isActive(), activeBefore);
-        return;
+      }
       case 'if':
-        this.pushConditional(this.evaluate(rest) !== 0, '#if');
+        this.pushConditional(
+          activeBefore &&
+            this.evaluate(rest, keyword, lineNumber, column) !== 0,
+          '#if',
+          lineNumber,
+          column
+        );
         record(rest, this.isActive(), activeBefore);
         this.recordReferences(raw, lineNumber, []);
         return;
       case 'elif': {
         const frame = topFrame();
         if (typeof frame === 'undefined') {
+          fail('#elif without #if');
           record(rest);
           return;
         }
-        const value = !frame.taken && this.evaluate(rest) !== 0;
+        if (frame.directive === '#else') {
+          fail('#elif after #else');
+        }
+        // Evaluated only where it can still decide something: after a group
+        // that was taken, or inside one that is skipped, it is not read.
+        const value =
+          !frame.taken &&
+          frame.parentActive &&
+          this.evaluate(rest, keyword, lineNumber, column) !== 0;
         frame.directive = '#elif';
         frame.active = frame.parentActive && value;
         frame.taken = frame.taken || value;
@@ -415,8 +756,14 @@ class Preprocessor {
       case 'else': {
         const frame = topFrame();
         if (typeof frame === 'undefined') {
+          fail('#else without #if');
           record('');
           return;
+        }
+        if (frame.directive === '#else') {
+          fail('#else after #else');
+        } else if (frame.parentActive) {
+          nothingAfter(rest);
         }
         frame.directive = '#else';
         frame.active = frame.parentActive && !frame.taken;
@@ -426,24 +773,35 @@ class Preprocessor {
       }
       case 'endif': {
         const frame = this.conditionals.pop();
+        if (typeof frame === 'undefined') {
+          fail('#endif without #if');
+        } else if (frame.parentActive) {
+          nothingAfter(rest);
+        }
         record('', undefined, frame?.parentActive ?? activeBefore);
         return;
       }
       case 'error':
         // gcc refuses the program with the directive's message - only where
         // the group is kept, which is what `#if` around one is for.
-        if (this.isActive()) {
-          this.errors.push({
-            line: lineNumber,
-            column: Math.max(raw.indexOf('#'), 0),
-            message: `#error${rest === '' ? '' : ` ${rest.trim()}`}`,
-          });
+        if (activeBefore) {
+          fail(`#error${rest === '' ? '' : ` ${rest.trim()}`}`);
+        }
+        record(rest);
+        return;
+      case 'warning':
+        // Said, and the program is translated all the same.
+        if (activeBefore) {
+          warn(
+            'warning-directive',
+            `#warning${rest === '' ? '' : ` ${rest.trim()}`}`
+          );
         }
         record(rest);
         return;
       case 'include':
-        if (this.isActive() && /^[<"]\s*assert\.h\s*[>"]/.test(rest)) {
-          this.includeAssert(lineNumber);
+        if (activeBefore) {
+          this.include(rest, lineNumber, column, nothingAfter);
         }
         // Dropped like every other directive: the engine provides the
         // library whichever headers are named. The blank line keeps the
@@ -451,10 +809,152 @@ class Preprocessor {
         record(rest);
         return;
       default:
-        // #pragma, #line: dropped. The blank line keeps the numbering.
+        // #pragma, #line: dropped. The blank line keeps the numbering. A
+        // `#` alone is the null directive (6.10.7), and `# 12 "main.c"` is
+        // how a preprocessor's own output marks a line; anything else is
+        // not a directive, and gcc says so only in a group that is kept.
+        if (
+          activeBefore &&
+          text !== '' &&
+          !/^[0-9]/.test(text) &&
+          !DROPPED_DIRECTIVES.has(keyword)
+        ) {
+          const written = keyword === '' ? text.split(/\s/)[0] : keyword;
+          const meant = closestDirective(written);
+          fail(
+            `invalid preprocessing directive #${written}` +
+              (meant === null ? '' : `; did you mean #${meant}?`)
+          );
+        }
         record(rest);
         return;
     }
+  }
+
+  /**
+   * The macro a `#define`, `#undef`, `#ifdef` or `#ifndef` is about, or
+   * null and what gcc says about the name it was given instead.
+   */
+  private macroName(
+    rest: string,
+    directive: string,
+    line: number,
+    column: number
+  ): string | null {
+    const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(rest)?.[0];
+    if (rest === '') {
+      this.fail(line, column, `no macro name given in #${directive} directive`);
+    } else if (typeof name === 'undefined') {
+      this.fail(line, column, 'macro names must be identifiers');
+    } else if (name === 'defined') {
+      this.fail(line, column, '"defined" cannot be used as a macro name');
+    } else {
+      return name;
+    }
+    return null;
+  }
+
+  /**
+   * `#include`, which has to name something that exists even though nothing
+   * is read from it. `<name>` is looked for where the implementation keeps
+   * its headers, and the standard library's are all it has; `"name"` is
+   * looked for beside the file first, among the program's own sources, and
+   * then there. A file nobody has was dropped like one somebody does, and
+   * what the program then lacked was reported one name at a time, as an
+   * undeclared function here and an undeclared macro there.
+   */
+  private include(
+    rest: string,
+    lineNumber: number,
+    column: number,
+    nothingAfter: (extra: string) => void
+  ) {
+    // A computed include (6.10.2p4): what is neither form as written is
+    // expanded, and has to be one of them then.
+    const operand = /^["<]/.test(rest)
+      ? rest
+      : this.expandFragment(rest, lineNumber, new Set<string>()).trim();
+    const form = /^(?:"([^"]*)"|<([^>]*)>)/.exec(operand);
+    if (form === null) {
+      this.fail(
+        lineNumber,
+        column,
+        '#include expects "FILENAME" or <FILENAME>'
+      );
+      return;
+    }
+    const quoted = typeof form[1] !== 'undefined';
+    const name = quoted ? form[1] : form[2];
+    if (name === '') {
+      this.fail(lineNumber, column, 'empty filename in #include');
+      return;
+    }
+    nothingAfter(operand.slice(form[0].length));
+    const own =
+      quoted && this.files !== null
+        ? includedFile(this.files, this.path, name)
+        : undefined;
+    if (typeof own !== 'undefined') {
+      this.readHeader(own);
+      return;
+    }
+    if (name.trim() === 'assert.h') {
+      this.includeAssert(lineNumber);
+    }
+    // Where nobody said which files there are, a quoted name is taken on
+    // trust.
+    if (!STANDARD_HEADERS.has(name) && !(quoted && this.files === null)) {
+      this.fail(lineNumber, column, `${name}: No such file or directory`);
+    }
+  }
+
+  /**
+   * What a header of the program's defines, read where it is included -
+   * for a text that does not contain it. The composed program has every
+   * file in it already, headers first, and reads none twice; a file checked
+   * on its own has only itself, and used to be read as if its headers
+   * defined nothing. `#ifndef LIMIT` then kept an `#error` that the header's
+   * `#define LIMIT` is there to prevent, and the tab said so.
+   *
+   * Only the definitions are taken. Nothing the header contains is written
+   * out, marked or reported: it has a tab and a check of its own.
+   */
+  private readHeader(file: PreprocessorFile) {
+    const path = normalizedPath(file.path);
+    if (this.ownPaths.has(path) || this.reading.has(path)) {
+      return;
+    }
+    // Everything that is about the including file's own lines is put aside
+    // and put back; the macros are what the header is read for.
+    const including = {
+      path: this.path,
+      conditionals: this.conditionals,
+      inBlockComment: this.inBlockComment,
+      commentAt: this.commentAt,
+      literalContinues: this.literalContinues,
+      expansions: this.expansions,
+      at: this.at,
+    };
+    this.path = file.path;
+    this.conditionals = [];
+    this.inBlockComment = false;
+    this.literalContinues = false;
+    this.expansions = [];
+    this.reading.add(path);
+    this.silent += 1;
+    const lines = file.text.split('\n');
+    this.runFile(lines, 0, lines.length, []);
+    this.silent -= 1;
+    this.reading.delete(path);
+    ({
+      path: this.path,
+      conditionals: this.conditionals,
+      inBlockComment: this.inBlockComment,
+      commentAt: this.commentAt,
+      literalContinues: this.literalContinues,
+      expansions: this.expansions,
+      at: this.at,
+    } = including);
   }
 
   /**
@@ -472,7 +972,7 @@ class Preprocessor {
       this.macros.set('assert', {
         params: ['ignore'],
         variadic: false,
-        definedAt: lineNumber,
+        definedAt: this.reading.size > 0 ? undefined : lineNumber,
         body: '((void)0)',
       });
     } else {
@@ -521,17 +1021,21 @@ class Preprocessor {
         afterDefined = false; // the macro `defined` is testing
       } else if (!ignore.has(name) && this.macros.has(name)) {
         const macro = this.macros.get(name) as Macro;
+        this.silent += 1;
+        const described = this.expandFragment(
+          name,
+          lineNumber,
+          new Set<string>()
+        );
+        this.silent -= 1;
         this.expansions.push({
           kind: 'macro',
           line: lineNumber,
           column: i,
           length: name.length,
           name,
-          text: this.expandFragment(name, lineNumber, new Set<string>()),
-          replacement: stepBefore(
-            this.expandFragment(name, lineNumber, new Set<string>()),
-            macro.body
-          ),
+          text: described,
+          replacement: stepBefore(described, macro.body),
           definedAt: macro.definedAt,
         });
       }
@@ -539,64 +1043,133 @@ class Preprocessor {
     }
   }
 
-  private pushConditional(value: boolean, directive: string) {
+  private pushConditional(
+    value: boolean,
+    directive: string,
+    line: number,
+    column: number
+  ) {
     const parentActive = this.isActive();
     this.conditionals.push({
       parentActive,
       directive,
+      line,
+      column,
       active: parentActive && value,
       taken: value,
     });
   }
 
-  private defineMacro(rest: string, lineNumber: number): string | null {
-    const nameMatch = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(rest);
-    if (nameMatch === null) {
+  /**
+   * Defines the macro a `#define` describes, and returns its name - or null,
+   * having said why, when it describes none: gcc defines nothing from a
+   * directive it refuses, and what was there before stays.
+   */
+  private defineMacro(
+    rest: string,
+    lineNumber: number,
+    column: number,
+    length: number
+  ): string | null {
+    const name = this.macroName(rest, 'define', lineNumber, column);
+    if (name === null) {
       return null;
     }
-    const name = nameMatch[1];
-    const pos = name.length;
+    let params: string[] | null = null;
+    let variadic = false;
+    let variadicName: string | undefined;
+    let bodyFrom = name.length;
     // Function-like only when the parenthesis touches the name, as in C.
-    if (rest[pos] === '(') {
-      const close = rest.indexOf(')', pos);
-      if (close === -1) {
+    if (rest[bodyFrom] === '(') {
+      const list = parseParameters(rest.slice(bodyFrom + 1));
+      if (typeof list === 'string') {
+        this.fail(lineNumber, column, list);
         return null;
       }
-      const inner = rest.slice(pos + 1, close).trim();
-      const declared =
-        inner === '' ? [] : inner.split(',').map((param) => param.trim());
-      const variadic =
-        declared.length > 0 && declared[declared.length - 1] === '...';
-      const params = variadic ? declared.slice(0, -1) : declared;
-      this.macros.set(name, {
-        params,
-        variadic,
-        definedAt: lineNumber,
-        body: stripComments(rest.slice(close + 1)).trim(),
-      });
-      return name;
+      ({ params, variadic, variadicName } = list);
+      bodyFrom += 1 + list.end;
     }
-    this.macros.set(name, {
-      params: null,
-      variadic: false,
-      definedAt: lineNumber,
-      body: stripComments(rest.slice(pos)).trim(),
-    });
+    const body = stripComments(rest.slice(bodyFrom)).trim();
+    const tokens = ppTokens(body);
+    const problem = replacementProblem(
+      tokens,
+      params === null
+        ? null
+        : params.concat(variadic ? [variadicName ?? '__VA_ARGS__'] : [])
+    );
+    if (problem !== null) {
+      this.fail(lineNumber, column, problem);
+      return null;
+    }
+    if (
+      tokens.includes('__VA_ARGS__') &&
+      !(variadic && typeof variadicName === 'undefined')
+    ) {
+      this.warn(
+        'va-args',
+        lineNumber,
+        column,
+        length,
+        '__VA_ARGS__ can only appear in the expansion of a C99 variadic macro'
+      );
+    }
+    const macro: Macro = {
+      params,
+      variadic,
+      // A line of a header being read is not a line of this text.
+      definedAt: this.reading.size > 0 ? undefined : lineNumber,
+      body,
+      ...(typeof variadicName === 'undefined' ? {} : { variadicName }),
+    };
+    const before = this.macros.get(name);
+    // One the implementation predefines is the program's to define, as
+    // `true` is where no header was asked for it.
+    if (
+      typeof before !== 'undefined' &&
+      before.predefined !== true &&
+      !sameDefinition(before, macro)
+    ) {
+      this.warn(
+        'macro-redefined',
+        lineNumber,
+        column,
+        length,
+        `"${name}" redefined: it already has a different definition, ` +
+          `which this one replaces from here on`
+      );
+    }
+    this.macros.set(name, macro);
     return name;
   }
 
-  /** Copies a line through, expanding macros outside literals and comments. */
-  private expandLine(line: string, lineNumber: number): string {
-    let out = '';
+  /**
+   * Copies a line through, expanding macros outside literals and comments,
+   * and returns the index of the last line it read. That is `first` unless
+   * a macro call ran on below it: the expansion is written where the call
+   * starts, each line the arguments took is left blank, and what follows the
+   * `)` is copied to its own line at its own column - so every statement
+   * after the call is still found where the reader wrote it.
+   */
+  private expandLines(
+    lines: string[],
+    first: number,
+    limit: number,
+    out: string[]
+  ): number {
+    let index = first;
+    let line = lines[index];
+    let text = '';
     let i = 0;
+    const continued = this.literalContinues;
+    this.literalContinues = false;
     while (i < line.length) {
       if (this.inBlockComment) {
         const end = line.indexOf('*/', i);
         if (end === -1) {
-          out += line.slice(i);
+          text += line.slice(i);
           i = line.length;
         } else {
-          out += line.slice(i, end + 2);
+          text += line.slice(i, end + 2);
           i = end + 2;
           this.inBlockComment = false;
         }
@@ -605,18 +1178,28 @@ class Preprocessor {
       const pair = line.substr(i, 2);
       if (pair === '/*') {
         this.inBlockComment = true;
-        out += pair;
+        this.commentAt = { line: index + 1, column: i };
+        text += pair;
         i += 2;
         continue;
       }
       if (pair === '//') {
-        out += line.slice(i);
+        text += line.slice(i);
         break;
       }
       const char = line[i];
       if (char === '"' || char === "'") {
         const end = skipLiteral(line, i);
-        out += line.slice(i, end);
+        if (!closesLiteral(line, i)) {
+          // A `\` at the end of the line carries the literal on to the next
+          // (5.1.1.2), whose first quote then closes it and opens nothing.
+          if (/\\\s*$/.test(line)) {
+            this.literalContinues = true;
+          } else if (!continued) {
+            this.fail(index + 1, i, `missing terminating ${char} character`);
+          }
+        }
+        text += line.slice(i, end);
         i = end;
         continue;
       }
@@ -626,43 +1209,151 @@ class Preprocessor {
           end += 1;
         }
         const name = line.slice(i, end);
+        this.at = { line: index + 1, column: i };
+        const macro = this.macros.get(name);
+        const definedAt =
+          typeof macro === 'undefined' ? undefined : macro.definedAt;
         const expansion = this.expandIdentifier(
           name,
           line,
           end,
-          lineNumber,
+          index + 1,
           new Set<string>()
         );
         if (expansion === null) {
-          out += name;
+          text += name;
           i = end;
-        } else {
-          const macro = this.macros.get(name);
+          continue;
+        }
+        if (expansion !== 'unclosed') {
           this.expansions.push({
             kind: 'macro',
-            line: lineNumber,
+            line: index + 1,
             column: i,
             length: expansion.next - i,
             name,
             text: expansion.text,
             replacement: stepBefore(expansion.text, expansion.replacement),
-            definedAt:
-              typeof macro === 'undefined' ? undefined : macro.definedAt,
+            definedAt,
           });
-          out += expansion.text;
+          text += expansion.text;
           i = expansion.next;
+          continue;
         }
+        const call = this.callAcrossLines(name, lines, index, end, limit);
+        if (call === null) {
+          text += name;
+          i = end;
+          continue;
+        }
+        this.expansions.push({
+          kind: 'macro',
+          line: index + 1,
+          column: i,
+          // As much of the call as this line holds: a span is one line's.
+          length: (call.line > index ? line.length : call.next) - i,
+          name,
+          text: call.text,
+          replacement: stepBefore(call.text, call.replacement),
+          definedAt,
+        });
+        text += call.text;
+        if (call.line > index) {
+          out.push(text);
+          for (let blank = index + 1; blank < call.line; blank += 1) {
+            out.push('');
+          }
+          index = call.line;
+          line = lines[index];
+          text = ' '.repeat(call.next);
+        }
+        i = call.next;
         continue;
       }
-      out += char;
+      text += char;
       i += 1;
     }
-    return out;
+    out.push(text);
+    return index;
+  }
+
+  /**
+   * The call of a function-like macro that does not end on the line its
+   * name is on: `after` is just past the name on line `index`, and `limit`
+   * is where the file stops. Null when it is not a call after all, or is one
+   * that cannot be expanded, which has been said.
+   */
+  private callAcrossLines(
+    name: string,
+    lines: string[],
+    index: number,
+    after: number,
+    limit: number
+  ): { text: string; replacement: string; line: number; next: number } | null {
+    const macro = this.macros.get(name);
+    if (typeof macro === 'undefined' || macro.params === null) {
+      return null;
+    }
+    // The `(` may itself be on a line below, with only white space between.
+    let first = index;
+    let open = after;
+    for (;;) {
+      const line = lines[first];
+      while (open < line.length && /\s/.test(line[open])) {
+        open += 1;
+      }
+      if (open < line.length) {
+        break;
+      }
+      if (first + 1 >= limit || this.isDirective(lines[first + 1])) {
+        return null;
+      }
+      first += 1;
+      open = 0;
+    }
+    if (lines[first][open] !== '(') {
+      return null;
+    }
+    const call = readCall(lines, first, open, limit, (line) =>
+      this.isDirective(line)
+    );
+    if (call === 'directive') {
+      // A directive among the arguments is undefined (6.10.3p11); the call
+      // is left as it is written and the parser says what it makes of it.
+      return null;
+    }
+    if (call === null) {
+      this.fail(
+        this.at.line,
+        this.at.column,
+        `unterminated argument list invoking macro "${name}"`
+      );
+      return null;
+    }
+    const args = readArguments(call.text, 0);
+    if (args === null) {
+      return null;
+    }
+    const invoked = this.invoke(
+      name,
+      macro.params,
+      macro,
+      args.values,
+      index + 1,
+      new Set<string>()
+    );
+    return invoked === null
+      ? null
+      : { ...invoked, line: call.line, next: call.next };
   }
 
   /**
    * Expands one identifier. `active` carries the macros already being expanded
    * so that a macro naming itself stops instead of recursing forever.
+   *
+   * `'unclosed'` is a function-like macro whose `(`, or the `)` that ends
+   * its arguments, is not in `line`: no call as far as this text goes, and
+   * possibly one for a caller that has the lines below it.
    */
   private expandIdentifier(
     name: string,
@@ -670,7 +1361,7 @@ class Preprocessor {
     after: number,
     lineNumber: number,
     active: Set<string>
-  ): { text: string; next: number; replacement?: string } | null {
+  ): { text: string; next: number; replacement?: string } | 'unclosed' | null {
     if (name === '__LINE__') {
       return { text: String(lineNumber), next: after };
     }
@@ -681,9 +1372,9 @@ class Preprocessor {
     if (typeof macro === 'undefined' || active.has(name)) {
       return null;
     }
-    const nested = new Set(active);
-    nested.add(name);
     if (macro.params === null) {
+      const nested = new Set(active);
+      nested.add(name);
       return {
         text: this.expandFragment(macro.body, lineNumber, nested),
         replacement: macro.body,
@@ -694,31 +1385,74 @@ class Preprocessor {
     while (open < line.length && /\s/.test(line[open])) {
       open += 1;
     }
+    if (open >= line.length) {
+      return 'unclosed';
+    }
     if (line[open] !== '(') {
       // A function-like macro without a call is just an identifier.
       return null;
     }
     const args = readArguments(line, open);
-    const required = macro.params.length;
-    const arity = args === null ? -1 : args.values.length;
-    const matches = macro.variadic ? required <= arity : required === arity;
-    if (args === null || !matches) {
+    if (args === null) {
+      return 'unclosed';
+    }
+    const invoked = this.invoke(
+      name,
+      macro.params,
+      macro,
+      args.values,
+      lineNumber,
+      active
+    );
+    return invoked === null ? null : { ...invoked, next: args.next };
+  }
+
+  /**
+   * Replaces a function-like macro's call by its replacement list, with the
+   * arguments it was `given` in place of its parameters. Null when it was
+   * given the wrong number of them, which is said in gcc's words and at the
+   * use: the call was left as written, and what was reported was a function
+   * of that name that nothing declares.
+   */
+  private invoke(
+    name: string,
+    named: string[],
+    macro: Macro,
+    given: string[],
+    lineNumber: number,
+    active: Set<string>
+  ): { text: string; replacement: string } | null {
+    const required = named.length;
+    // `F()` gives a macro that takes a parameter one argument, an empty one.
+    const values = given.length === 0 && required > 0 ? [''] : given;
+    if (
+      macro.variadic ? values.length < required : values.length !== required
+    ) {
+      // gcc counts the `...` among the parameters it says a macro takes.
+      const takes = required + (macro.variadic ? 1 : 0);
+      this.fail(
+        this.at.line,
+        this.at.column,
+        values.length < required
+          ? `macro "${name}" requires ${takes} arguments, but only ${values.length} given`
+          : `macro "${name}" passed ${values.length} arguments, but takes just ${takes}`
+      );
       return null;
     }
-    const expandedArgs = args.values.map((value) =>
+    const nested = new Set(active);
+    nested.add(name);
+    const expandedArgs = values.map((value) =>
       this.expandFragment(value, lineNumber, active)
     );
     // The variable part is one more parameter, named __VA_ARGS__, holding the
     // remaining arguments with their commas - which is exactly how it behaves:
     // expanded in a normal position, raw as the operand of # or ##.
     const params = macro.variadic
-      ? macro.params.concat(['__VA_ARGS__'])
-      : macro.params;
+      ? named.concat([macro.variadicName ?? '__VA_ARGS__'])
+      : named;
     const rawValues = macro.variadic
-      ? args.values
-          .slice(0, required)
-          .concat([args.values.slice(required).join(', ')])
-      : args.values;
+      ? values.slice(0, required).concat([values.slice(required).join(', ')])
+      : values;
     const expandedValues = macro.variadic
       ? expandedArgs
           .slice(0, required)
@@ -728,12 +1462,17 @@ class Preprocessor {
       macro.body,
       params,
       rawValues,
-      expandedValues
+      expandedValues,
+      (left, right) =>
+        this.fail(
+          this.at.line,
+          this.at.column,
+          `pasting "${left}" and "${right}" does not give a valid preprocessing token`
+        )
     );
     return {
       text: this.expandFragment(substituted, lineNumber, nested),
       replacement: substituted,
-      next: args.next,
     };
   }
 
@@ -766,7 +1505,7 @@ class Preprocessor {
           lineNumber,
           active
         );
-        if (expansion === null) {
+        if (expansion === null || expansion === 'unclosed') {
           out += name;
           i = end;
         } else {
@@ -781,28 +1520,49 @@ class Preprocessor {
     return out;
   }
 
-  /** Evaluates an #if / #elif expression. Unknown identifiers are 0, as in C. */
-  private evaluate(expression: string): number {
-    const resolved = expression.replace(
-      /defined\s*(?:\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)|([A-Za-z_][A-Za-z0-9_]*))/g,
-      (_all, parenthesised, bare) =>
-        this.macros.has(parenthesised || bare) ? '1' : '0'
-    );
-    const expanded = this.expandFragment(resolved, 0, new Set<string>());
+  /**
+   * Evaluates an #if / #elif expression. Unknown identifiers are 0, as in C.
+   * One that is not a constant expression is refused in gcc's words, and its
+   * group is skipped: it used to count as zero in silence, so `#if 1 / 0`
+   * quietly chose its `#else`.
+   */
+  private evaluate(
+    expression: string,
+    directive: 'if' | 'elif',
+    line: number,
+    column: number
+  ): number {
     try {
-      return evaluateConstantExpression(expanded);
-    } catch {
+      const resolved = expression.replace(
+        /\bdefined\b\s*(\(?)\s*([A-Za-z_][A-Za-z0-9_]*)?\s*(\)?)/g,
+        (_all, open: string, name: string | undefined, close: string) => {
+          if (typeof name === 'undefined') {
+            throw new ExpressionError(
+              'operator "defined" requires an identifier'
+            );
+          }
+          if (open !== '' && close === '') {
+            throw new ExpressionError('missing \')\' after "defined"');
+          }
+          // A `)` that `defined X` did not open closes something else.
+          return (
+            (this.isDefined(name) ? '1' : '0') + (open === '' ? close : '')
+          );
+        }
+      );
+      return evaluateExpression(
+        this.expandFragment(resolved, line, new Set<string>()),
+        directive
+      );
+    } catch (error) {
+      if (error instanceof ExpressionError) {
+        this.fail(line, column, error.message);
+      }
       return 0;
     }
   }
 }
 
-/**
- * Drops comments from a macro body. A real preprocessor removes them before it
- * ever sees a directive, so `#define N 7 /* seven *\/` defines `7`, not
- * `7 /* seven *\/` - which would otherwise be pasted into every use and shown
- * in the editor's tooltip.
- */
 const MONTHS = [
   'Jan',
   'Feb',
@@ -836,6 +1596,12 @@ export function buildTimeLiteral(
   return `"${two(now.getHours())}:${two(now.getMinutes())}:${two(now.getSeconds())}"`;
 }
 
+/**
+ * Drops comments from a macro body. A real preprocessor removes them before it
+ * ever sees a directive, so `#define N 7 /* seven *\/` defines `7`, not
+ * `7 /* seven *\/` - which would otherwise be pasted into every use and shown
+ * in the editor's tooltip.
+ */
 function stripComments(text: string): string {
   let out = '';
   let i = 0;
@@ -878,6 +1644,352 @@ function skipLiteral(text: string, start: number): number {
     i += 1;
   }
   return text.length;
+}
+
+/** Whether the literal opening at `start` closes before the text ends. */
+function closesLiteral(text: string, start: number): boolean {
+  for (let i = start + 1; i < text.length; i += 1) {
+    if (text[i] === '\\') {
+      i += 1;
+    } else if (text[i] === text[start]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Where `text` opens a block comment it does not close, or -1. */
+function unclosedComment(text: string): number {
+  let i = 0;
+  while (i < text.length) {
+    if (text.startsWith('/*', i)) {
+      const end = text.indexOf('*/', i + 2);
+      if (end === -1) {
+        return i;
+      }
+      i = end + 2;
+    } else if (text.startsWith('//', i)) {
+      return -1;
+    } else if (text[i] === '"' || text[i] === "'") {
+      i = skipLiteral(text, i);
+    } else {
+      i += 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * A macro call's parenthesised arguments, read from the `(` at `open` on
+ * line `first` through the lines below it until that parenthesis closes.
+ * The text is the call as one line would have written it: each comment and
+ * each line end is a space, as it is to a compiler. `line` and `next` are
+ * where the `)` was, and what follows it starts.
+ *
+ * `'directive'` when a directive comes before the `)`, and null when the
+ * file ends, at `limit`, before it.
+ */
+function readCall(
+  lines: string[],
+  first: number,
+  open: number,
+  limit: number,
+  isDirective: (line: string) => boolean
+): { text: string; line: number; next: number } | 'directive' | null {
+  let text = '';
+  let depth = 0;
+  let inComment = false;
+  for (let index = first; index < limit; index += 1) {
+    const line = lines[index];
+    let i = index === first ? open : 0;
+    if (index > first) {
+      if (!inComment && isDirective(line)) {
+        return 'directive';
+      }
+      text += ' ';
+    }
+    while (i < line.length) {
+      if (inComment) {
+        const end = line.indexOf('*/', i);
+        if (end === -1) {
+          break;
+        }
+        inComment = false;
+        text += ' ';
+        i = end + 2;
+        continue;
+      }
+      if (line.startsWith('/*', i)) {
+        inComment = true;
+        i += 2;
+        continue;
+      }
+      if (line.startsWith('//', i)) {
+        break;
+      }
+      const char = line[i];
+      if (char === '"' || char === "'") {
+        const end = skipLiteral(line, i);
+        text += line.slice(i, end);
+        i = end;
+        continue;
+      }
+      if (char === '(') {
+        depth += 1;
+      } else if (char === ')') {
+        depth -= 1;
+        if (depth === 0) {
+          return { text: text + char, line: index, next: i + 1 };
+        }
+      }
+      text += char;
+      i += 1;
+    }
+  }
+  return null;
+}
+
+/**
+ * A function-like macro's parameter list, read from just after its `(`:
+ * the names, whether it ends in `...`, and where its `)` is - or, as a
+ * string, what gcc says about a list that is not one. `args...` is gcc's
+ * way of naming the variable part, which it reads without comment.
+ */
+function parseParameters(
+  text: string
+):
+  | { params: string[]; variadic: boolean; variadicName?: string; end: number }
+  | string {
+  const params: string[] = [];
+  let variadic = false;
+  let variadicName: string | undefined;
+  /** A name was just read, so a `,` or the `)` is what comes next. */
+  let named = false;
+  let i = 0;
+  for (;;) {
+    while (i < text.length && /\s/.test(text[i])) {
+      i += 1;
+    }
+    if (variadic && text[i] !== ')') {
+      return 'expected \')\' after "..."';
+    }
+    if (i >= text.length) {
+      return named
+        ? "expected ')' before end of line"
+        : 'expected parameter name before end of line';
+    }
+    const char = text[i];
+    if (char === ')') {
+      if (named || variadic || params.length === 0) {
+        return { params, variadic, variadicName, end: i + 1 };
+      }
+      return 'expected parameter name, found ")"';
+    }
+    if (char === ',') {
+      if (!named) {
+        return 'expected parameter name, found ","';
+      }
+      named = false;
+      i += 1;
+    } else if (text.startsWith('...', i)) {
+      variadic = true;
+      if (named) {
+        variadicName = params.pop();
+      }
+      i += 3;
+    } else if (IDENT_START.test(char)) {
+      let end = i + 1;
+      while (end < text.length && IDENT_CHAR.test(text[end])) {
+        end += 1;
+      }
+      const name = text.slice(i, end);
+      if (named) {
+        return `expected ',' or ')', found "${name}"`;
+      }
+      if (name === '__VA_ARGS__') {
+        return '__VA_ARGS__ can only appear in the expansion of a C99 variadic macro';
+      }
+      if (params.includes(name)) {
+        return `duplicate macro parameter "${name}"`;
+      }
+      params.push(name);
+      named = true;
+      i = end;
+    } else {
+      const found = ppTokens(text.slice(i))[0];
+      return named
+        ? `expected ',' or ')', found "${found}"`
+        : `expected parameter name, found "${found}"`;
+    }
+  }
+}
+
+/** The punctuators of C11 6.4.6 longer than one character, longest first. */
+const PUNCTUATORS = [
+  '%:%:',
+  '...',
+  '<<=',
+  '>>=',
+  '->',
+  '++',
+  '--',
+  '<<',
+  '>>',
+  '<=',
+  '>=',
+  '==',
+  '!=',
+  '&&',
+  '||',
+  '*=',
+  '/=',
+  '%=',
+  '+=',
+  '-=',
+  '&=',
+  '^=',
+  '|=',
+  '##',
+  '<:',
+  ':>',
+  '<%',
+  '%>',
+  '%:',
+];
+
+/**
+ * The preprocessing tokens of a replacement list (6.4): identifiers,
+ * numbers, literals with their prefix, punctuators, and any other character
+ * on its own. What `##` may join and what `#` has to be followed by are
+ * both questions about tokens, not about characters.
+ */
+function ppTokens(text: string): string[] {
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    if (/\s/.test(text[i])) {
+      i += 1;
+      continue;
+    }
+    const rest = text.slice(i);
+    const prefix = /^(?:u8|[uUL])?(?=["'])/.exec(rest);
+    if (prefix !== null) {
+      const end = skipLiteral(text, i + prefix[0].length);
+      tokens.push(text.slice(i, end));
+      i = end;
+      continue;
+    }
+    const word =
+      /^(?:[A-Za-z_][A-Za-z0-9_]*|\.?[0-9](?:[eEpP][+-]|[A-Za-z0-9_.])*)/.exec(
+        rest
+      );
+    const token =
+      word !== null
+        ? word[0]
+        : (PUNCTUATORS.find((punctuator) => rest.startsWith(punctuator)) ??
+          text[i]);
+    tokens.push(token);
+    i += token.length;
+  }
+  return tokens;
+}
+
+/**
+ * What a replacement list has wrong with it, in gcc's words, or null.
+ * `params` is null for an object-like macro, where `#` is only a token.
+ *
+ * `##` joins the tokens on either side of it, so it needs one on each
+ * (6.10.3.3p1); `#` makes a string of an argument, so in a function-like
+ * macro a parameter has to follow it (6.10.3.2p1). And a quote that is
+ * never closed is not a token at all: pasted into a use, it took the rest
+ * of that line with it, and the file was reported to end early.
+ */
+function replacementProblem(
+  tokens: string[],
+  params: string[] | null
+): string | null {
+  if (tokens[0] === '##' || tokens[tokens.length - 1] === '##') {
+    return "'##' cannot appear at either end of a macro expansion";
+  }
+  for (const [index, token] of tokens.entries()) {
+    if (
+      params !== null &&
+      token === '#' &&
+      !params.includes(tokens[index + 1])
+    ) {
+      return "'#' is not followed by a macro parameter";
+    }
+    const quote = /^(?:u8|[uUL])?(["'])/.exec(token);
+    if (quote !== null && !closesLiteral(token, quote[0].length - 1)) {
+      return `missing terminating ${quote[1]} character`;
+    }
+  }
+  return null;
+}
+
+/** Whether two definitions of one macro are the same definition (6.10.3p2). */
+function sameDefinition(first: Macro, second: Macro): boolean {
+  const spaced = (body: string): string => body.replace(/\s+/g, ' ');
+  return (
+    first.variadic === second.variadic &&
+    first.variadicName === second.variadicName &&
+    (first.params ?? []).join(',') === (second.params ?? []).join(',') &&
+    (first.params === null) === (second.params === null) &&
+    spaced(first.body) === spaced(second.body)
+  );
+}
+
+/**
+ * How many single-character edits turn `from` into `to`, two neighbours
+ * changing places counted as one.
+ */
+function editDistance(from: string, to: string): number {
+  const rows: number[][] = [Array.from({ length: to.length + 1 }, (_, j) => j)];
+  for (let i = 1; i <= from.length; i += 1) {
+    rows.push([i]);
+    for (let j = 1; j <= to.length; j += 1) {
+      let distance = Math.min(
+        rows[i - 1][j] + 1,
+        rows[i][j - 1] + 1,
+        rows[i - 1][j - 1] + (from[i - 1] === to[j - 1] ? 0 : 1)
+      );
+      if (
+        i > 1 &&
+        j > 1 &&
+        from[i - 1] === to[j - 2] &&
+        from[i - 2] === to[j - 1]
+      ) {
+        distance = Math.min(distance, rows[i - 2][j - 2] + 1);
+      }
+      rows[i].push(distance);
+    }
+  }
+  return rows[from.length][to.length];
+}
+
+/**
+ * The directive `written` was probably meant to be, or null when it is not
+ * near any. Near is gcc's measure: within a third of the longer word's
+ * length, so `#defne` is `#define` and `#foo` is nothing.
+ */
+function closestDirective(written: string): string | null {
+  const lower = written.toLowerCase();
+  let closest: string | null = null;
+  let least = Infinity;
+  for (const directive of STANDARD_DIRECTIVES) {
+    const longer = Math.max(lower.length, directive.length);
+    const shorter = Math.min(lower.length, directive.length);
+    const allowed =
+      longer - shorter <= 1
+        ? Math.max(Math.floor(longer / 3), 1)
+        : Math.floor((longer + 2) / 3);
+    const distance = editDistance(lower, directive);
+    if (distance <= allowed && distance < least) {
+      closest = directive;
+      least = distance;
+    }
+  }
+  return closest;
 }
 
 /** Reads a macro call's arguments, `open` pointing at the opening parenthesis. */
@@ -933,7 +2045,8 @@ function substituteParams(
   body: string,
   params: string[],
   rawArgs: string[],
-  expandedArgs: string[]
+  expandedArgs: string[],
+  badPaste: (left: string, right: string) => void = () => undefined
 ): string {
   const argument = (name: string, raw: boolean): string | null => {
     const index = params.indexOf(name);
@@ -977,6 +2090,29 @@ function substituteParams(
       if (!commaIdiom) {
         out = out.replace(/\s+$/, '');
       }
+      // The token on the left of the `##`, as the call gave it: an argument's
+      // last when it is a parameter. Read from the body, not from `out`,
+      // which cannot say whether an empty argument was put there.
+      const before = ppTokens(body.slice(0, i)).pop();
+      const left =
+        typeof before === 'undefined'
+          ? undefined
+          : ppTokens(argument(before, true) ?? before).pop();
+      // What the two make has to be one token (6.10.3.3p3), which `1` and
+      // `+` do not: the result was two tokens, and the parser's complaint
+      // was about a line that shows neither. An empty argument pastes with
+      // anything.
+      const pasted = (text: string) => {
+        const right = ppTokens(text)[0];
+        if (
+          !commaIdiom &&
+          typeof left !== 'undefined' &&
+          typeof right !== 'undefined' &&
+          ppTokens(left + right).length !== 1
+        ) {
+          badPaste(left, right);
+        }
+      };
       i += 2;
       while (i < body.length && /\s/.test(body[i])) {
         i += 1;
@@ -985,12 +2121,15 @@ function substituteParams(
         const end = readIdentifier(body, i);
         const name = body.slice(i, end);
         const raw = argument(name, true);
+        pasted(raw === null ? name : raw);
         if (commaIdiom && raw === '') {
           out = out.replace(/,\s*$/, '');
         } else {
           out += raw === null ? name : raw;
         }
         i = end;
+      } else {
+        pasted(body.slice(i));
       }
       continue;
     }
@@ -1036,9 +2175,65 @@ function stringify(text: string): string {
 
 type Token = string;
 
-/** Tokenises and evaluates a C constant expression (integers only). */
+/** What a character constant's backslash stands for, by the letter after it. */
+const SIMPLE_ESCAPES: Record<string, number> = {
+  a: 7,
+  b: 8,
+  f: 12,
+  n: 10,
+  r: 13,
+  t: 9,
+  v: 11,
+};
+
+/** The value of a character constant, given what is between its quotes. */
+function characterValue(body: string): number {
+  const octal = /^\\([0-7]{1,3})$/.exec(body);
+  if (octal !== null) {
+    return parseInt(octal[1], 8);
+  }
+  const hex = /^\\x([0-9a-fA-F]+)$/.exec(body);
+  if (hex !== null) {
+    return parseInt(hex[1], 16);
+  }
+  return body[0] === '\\'
+    ? (SIMPLE_ESCAPES[body[1]] ?? body.charCodeAt(1))
+    : body.charCodeAt(0);
+}
+
+/**
+ * Tokenises and evaluates a C constant expression (integers only).
+ *
+ * Forgiving, for the enumerator values that share it (`EnumTable.ts`): what
+ * it cannot read counts as zero, and what follows a complete expression is
+ * left alone. `#if` reads the same grammar and forgives nothing.
+ */
 export function evaluateConstantExpression(expression: string): number {
+  return evaluateExpression(expression, null);
+}
+
+/**
+ * The evaluator behind both. `directive` is the `#if` or `#elif` whose
+ * operand this is, and then an expression that is not one is refused, with
+ * gcc's sentence for it thrown as an `ExpressionError`; null forgives.
+ */
+function evaluateExpression(
+  expression: string,
+  directive: 'if' | 'elif' | null
+): number {
+  const strict = directive !== null;
+  const refuse = (message: string): void => {
+    if (strict) {
+      throw new ExpressionError(message);
+    }
+  };
   const tokens: Token[] = [];
+  /** Each token as it was written, for a message to quote. */
+  const written: string[] = [];
+  const push = (token: Token, spelling: string = token) => {
+    tokens.push(token);
+    written.push(spelling);
+  };
   let i = 0;
   while (i < expression.length) {
     const char = expression[i];
@@ -1046,21 +2241,60 @@ export function evaluateConstantExpression(expression: string): number {
       i += 1;
       continue;
     }
-    if (/[0-9]/.test(char)) {
-      const match = /^(0[xX][0-9a-fA-F]+|[0-9]+)[uUlL]*/.exec(
+    // A number as the preprocessor reads one, which is more than an integer
+    // when it is not one: `1.5`, `1e3`, `7up`.
+    const number = /^\.?[0-9](?:[eEpP][+-]|[0-9A-Za-z_.])*/.exec(
+      expression.slice(i)
+    );
+    if (/[0-9]/.test(char) || (strict && number !== null)) {
+      const match = /^(0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+)[uUlL]*/.exec(
         expression.slice(i)
       );
+      const whole = number === null ? '' : number[0];
+      if (match === null || whole.length > match[0].length) {
+        const floating = /^0[xX]/.test(whole)
+          ? /[.pP]/.test(whole)
+          : /[.eE]/.test(whole);
+        refuse(
+          floating
+            ? 'floating constant in preprocessor expression'
+            : `invalid suffix "${whole.slice(
+                match === null ? 0 : match[1].length
+              )}" on integer constant`
+        );
+      }
       const literal = match === null ? char : match[1];
-      tokens.push(String(Number(literal)));
+      push(String(Number(literal)), literal);
       i += match === null ? 1 : match[0].length;
       continue;
+    }
+    if (char === "'" && closesLiteral(expression, i)) {
+      const end = skipLiteral(expression, i);
+      const value = characterValue(expression.slice(i + 1, end - 1));
+      if (isNaN(value)) {
+        refuse('empty character constant');
+      }
+      push(String(isNaN(value) ? 0 : value), expression.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (strict && (char === '"' || char === "'")) {
+      refuse(
+        closesLiteral(expression, i)
+          ? `token "${expression.slice(
+              i,
+              skipLiteral(expression, i)
+            )}" is not valid in preprocessor expressions`
+          : `missing terminating ${char} character`
+      );
     }
     if (IDENT_START.test(char)) {
       let end = i + 1;
       while (end < expression.length && IDENT_CHAR.test(expression[end])) {
         end += 1;
       }
-      tokens.push('0'); // an identifier that survived expansion is 0 in C
+      // an identifier that survived expansion is 0 in C
+      push('0', expression.slice(i, end));
       i = end;
       continue;
     }
@@ -1068,15 +2302,23 @@ export function evaluateConstantExpression(expression: string): number {
     if (
       ['==', '!=', '<=', '>=', '&&', '||', '<<', '>>'].indexOf(three) !== -1
     ) {
-      tokens.push(three);
+      push(three);
       i += 2;
       continue;
     }
-    tokens.push(char);
+    if ('()!~+-*/%<>&^|?:,'.indexOf(char) === -1) {
+      refuse(`token "${char}" is not valid in preprocessor expressions`);
+    }
+    push(char);
     i += 1;
+  }
+  if (tokens.length === 0) {
+    refuse(`#${directive} with no expression`);
   }
 
   let pos = 0;
+  /** Above zero inside an operand whose value is not used: `0 && 1 / 0`. */
+  let unused = 0;
   const peek = () => tokens[pos];
   const eat = (token: string) => {
     if (tokens[pos] === token) {
@@ -1085,46 +2327,95 @@ export function evaluateConstantExpression(expression: string): number {
     }
     return false;
   };
-  const parseUnary = (): number => {
+  /** What gcc says of the token here, where an operator or the end belongs. */
+  const refuseToken = () => {
+    if (peek() === ')') {
+      refuse("missing '(' in expression");
+    } else if (peek() === ':') {
+      refuse("':' without preceding '?'");
+    } else {
+      refuse(`missing binary operator before token "${written[pos]}"`);
+    }
+  };
+  /** An operand; `after` is the operator waiting for it, or `(`, or nothing. */
+  const parseUnary = (after: string): number => {
     if (eat('!')) {
-      return parseUnary() === 0 ? 1 : 0;
+      return parseUnary('!') === 0 ? 1 : 0;
     }
     if (eat('-')) {
-      return -parseUnary();
+      return -parseUnary('-');
     }
     if (eat('+')) {
-      return parseUnary();
+      return parseUnary('+');
     }
     if (eat('~')) {
-      return ~parseUnary();
+      return ~parseUnary('~');
     }
     if (eat('(')) {
-      const value = parseOr();
-      eat(')');
+      if (peek() === ')') {
+        refuse("missing expression between '(' and ')'");
+      }
+      const value = parseComma('(');
+      if (!eat(')')) {
+        if (typeof peek() === 'undefined') {
+          refuse("missing ')' in expression");
+        } else {
+          refuseToken();
+        }
+      }
       return value;
     }
     const token = peek();
+    if (typeof token === 'undefined' || token === ')') {
+      if (after === '(') {
+        refuse("missing ')' in expression");
+      } else if (after === '') {
+        refuse("missing '(' in expression");
+      } else {
+        refuse(`operator '${after}' has no right operand`);
+      }
+    } else if (token === ':') {
+      refuse("':' without preceding '?'");
+    } else if (!/^[0-9]/.test(token)) {
+      refuse(`operator '${token}' has no left operand`);
+    }
     pos += 1;
     const value = Number(token);
     return isNaN(value) ? 0 : value;
   };
   const binary =
-    (next: () => number, operators: string[]): (() => number) =>
-    () => {
-      let left = next();
+    (
+      next: (after: string) => number,
+      operators: string[]
+    ): ((after: string) => number) =>
+    (after) => {
+      let left = next(after);
       while (operators.indexOf(peek()) !== -1) {
         const operator = peek();
         pos += 1;
-        const right = next();
+        // The right of `&&` and `||` is not evaluated where the left has
+        // decided, so `defined(N) && 10 / N` divides by nothing.
+        const decided =
+          (operator === '&&' && left === 0) ||
+          (operator === '||' && left !== 0);
+        unused += decided ? 1 : 0;
+        const right = next(operator);
+        unused -= decided ? 1 : 0;
         switch (operator) {
           case '*':
             left = left * right;
             break;
           case '/':
-            left = right === 0 ? 0 : Math.trunc(left / right);
-            break;
           case '%':
-            left = right === 0 ? 0 : left % right;
+            if (right === 0 && unused === 0) {
+              refuse('division by zero in #if');
+            }
+            left =
+              right === 0
+                ? 0
+                : operator === '/'
+                  ? Math.trunc(left / right)
+                  : left % right;
             break;
           case '+':
             left = left + right;
@@ -1187,16 +2478,47 @@ export function evaluateConstantExpression(expression: string): number {
   const parseBitOr = binary(parseBitXor, ['|']);
   const parseAnd = binary(parseBitOr, ['&&']);
   const parseOr = binary(parseAnd, ['||']);
-  return parseOr();
+  const parseConditional = (after: string): number => {
+    const condition = parseOr(after);
+    if (!eat('?')) {
+      return condition;
+    }
+    unused += condition === 0 ? 1 : 0;
+    const whenTrue = parseComma('?');
+    unused -= condition === 0 ? 1 : 0;
+    if (!eat(':')) {
+      refuse("'?' without following ':'");
+    }
+    unused += condition === 0 ? 0 : 1;
+    const whenFalse = parseConditional(':');
+    unused -= condition === 0 ? 0 : 1;
+    return condition === 0 ? whenFalse : whenTrue;
+  };
+  const parseComma = (after: string): number => {
+    let value = parseConditional(after);
+    while (eat(',')) {
+      value = parseConditional(',');
+    }
+    return value;
+  };
+  const value = parseComma('');
+  if (pos < tokens.length) {
+    refuseToken();
+  }
+  return value;
 }
 
 /** The preprocessed source, plus what was replaced where in the original. */
-export function preprocessSource(code: string): {
+export function preprocessSource(
+  code: string,
+  unit?: PreprocessorUnit
+): {
   code: string;
   expansions: Expansion[];
   errors: DirectiveError[];
+  warnings: DirectiveWarning[];
 } {
-  return new Preprocessor().run(code);
+  return new Preprocessor().run(code, unit);
 }
 
 export function preprocess(code: string): string {

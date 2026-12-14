@@ -9,7 +9,7 @@ import { Expansion } from '../interpreter/Expansion';
 import { RuntimeDiagnostic } from '../interpreter/RuntimeDiagnostic';
 import { LintDiagnostic } from '../interpreter/TeachingLint';
 import { LIBRARY_TYPE_PATTERN } from '../interpreter/library/types';
-import type { SourceAnalysis } from '../interpreter/CPP14';
+import type { SourceAnalysis, SourceUnits } from '../interpreter/CPP14';
 import type { OutputSpan } from '../interpreter/stream';
 import { ExecutionSource } from './executionSource';
 import type { SourceLocation } from './executionSource';
@@ -403,6 +403,24 @@ const sourceFilesOf = (request: Request): SourceFile[] =>
         ...request.files.filter((file) => file.path !== request.entry),
       ];
 
+/**
+ * Where the text of one file, and the text of the composed program, came
+ * from - what the preprocessor cannot tell from either string. Which files
+ * there are decides what `#include "shelf.h"` names, if anything, and
+ * where each begins in the composed unit decides where an `#if` nobody
+ * closed stops: at the end of its own file, not of the program.
+ */
+const unitsOf = (
+  path: string,
+  sources: SourceFile[],
+  execution: ExecutionSource
+): Required<SourceUnits> => {
+  return {
+    local: { segments: [{ path, firstLine: 1 }], files: sources },
+    linked: { segments: execution.files, files: sources },
+  };
+};
+
 /** The composed source used for execution; syntax checks remain entry-only. */
 const executionSourceOf = (request: Request): ExecutionSource =>
   new ExecutionSource(
@@ -464,7 +482,11 @@ interface CheckedProgram extends PreparedStart {
 
 /** Implemented by interpreters that can describe their source. */
 interface ExpansionSource {
-  analyze(code: string, linkedCode?: string): SourceAnalysis;
+  analyze(
+    code: string,
+    linkedCode?: string,
+    units?: SourceUnits
+  ): SourceAnalysis;
   getExpansions(code: string): Expansion[];
   getConstructs(code: string): Construct[];
   getLints(code: string, linkedCode?: string): LintDiagnostic[];
@@ -772,7 +794,15 @@ export class Server {
         );
       }
       case 'Preprocess': {
-        return this.Preprocess(activeTextOf(request), requestedExecution);
+        return this.Preprocess(
+          activeTextOf(request),
+          requestedExecution,
+          unitsOf(
+            activePathOf(request),
+            sourceFilesOf(request),
+            requestedExecution
+          )
+        );
       }
       case 'SyntaxCheck': {
         return this.SyntaxCheck(
@@ -792,20 +822,21 @@ export class Server {
    */
   private async Preprocess(
     code: string,
-    execution: ExecutionSource
+    execution: ExecutionSource,
+    units: Required<SourceUnits>
   ): Promise<Response> {
     // Keep this in the interpreter chunk even though the fast path needs only
     // the preprocessor. A reader still downloads one lazy C-language chunk.
     // prettier-ignore
     const module = await import(/* webpackChunkName: "CPP14" */ '../interpreter/preprocess');
-    const expansions = module.preprocessSource(code).expansions;
+    const expansions = module.preprocessSource(code, units.local).expansions;
     return {
       errors: [],
       expansions,
       programExpansions:
         execution.code === code
           ? expansions
-          : module.preprocessSource(execution.code).expansions,
+          : module.preprocessSource(execution.code, units.linked).expansions,
       sourcecode: code,
       model: emptyStepModel(),
       debugState: 'Stop',
@@ -1258,7 +1289,11 @@ export class Server {
     if (!reportsExpansions(interpreter)) {
       throw new Error('interpreter cannot analyze source');
     }
-    const analysis = interpreter.analyze(code, execution.code);
+    const analysis = interpreter.analyze(
+      code,
+      execution.code,
+      unitsOf(path, sources, execution)
+    );
     const errors: SyntaxErrorModel[] = analysis.errors.map(
       ({ line, charPositionInLine, getMsg }) => ({
         line,
@@ -1325,8 +1360,12 @@ export class Server {
     if (!reportsExpansions(interpreter)) {
       throw new Error('interpreter cannot analyze source');
     }
-    const analysis = interpreter.analyze(execution.code);
     const fallback = request.entry ?? sources[0]?.path ?? '';
+    const analysis = interpreter.analyze(
+      execution.code,
+      execution.code,
+      unitsOf(fallback, sources, execution)
+    );
     const byPath = errorsByFile(
       analysis.programErrors,
       execution,
