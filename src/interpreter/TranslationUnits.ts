@@ -362,6 +362,11 @@ export interface UnitDefinitions {
    * header that nothing includes: no compiler is ever shown it.
    */
   unitsOf(defined: Defined): string[];
+  /**
+   * The units that are given a line of the composed program, each named
+   * once. None for a line of a header that nothing includes.
+   */
+  unitsAt(line: number): string[];
   /** The file a line of the composed program is in, and its line there. */
   locate(line: number): { path: string; line: number };
 }
@@ -411,10 +416,14 @@ export function unitDefinitions(
   const reported = new Set<Defined>();
   /** The units that keep each definition. */
   const holders = new Map<Defined, string[]>();
+  /** What each unit read, for a line that is asked about afterwards. */
+  const read = new Map<string, Reading[]>();
 
   for (const unitPath of program.units) {
     const occurrences: Occurrence[] = [];
-    for (const reading of program.readings(unitPath)) {
+    const readings = program.readings(unitPath);
+    read.set(unitPath, readings);
+    for (const reading of readings) {
       for (const { defined: one, line } of byFile.get(reading.path) ?? []) {
         const order = reading.kept.get(line);
         if (typeof order !== 'undefined') {
@@ -568,6 +577,14 @@ export function unitDefinitions(
       (left, right) => left.line - right.line || left.column - right.column
     ),
     unitsOf: (one) => holders.get(one) ?? [],
+    unitsAt: (line) => {
+      const at = program.locate(line);
+      return program.units.filter((unitPath) =>
+        (read.get(unitPath) ?? []).some(
+          (reading) => reading.path === at.path && reading.kept.has(at.line)
+        )
+      );
+    },
     locate: (line) => program.locate(line),
   };
 }

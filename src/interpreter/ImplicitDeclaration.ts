@@ -470,6 +470,15 @@ const STANDARD_FUNCTIONS: ReadonlySet<string> = new Set([
  * nothing in the program declares it (`declared`), the interpreter does not
  * provide it (`provided`), and it is not a standard library function.
  */
+/**
+ * Whether the C library defines a function by this name, so that a program
+ * which declares it by hand (`int abs(int n);`) and never includes the
+ * header still links.
+ */
+export function isStandardFunction(name: string): boolean {
+  return STANDARD_FUNCTIONS.has(name);
+}
+
 export function isImplicitlyDeclared(
   name: string,
   declared: (name: string) => boolean,

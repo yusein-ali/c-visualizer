@@ -59,7 +59,7 @@ import {
   programDiagnostics,
   teachingDiagnostics,
 } from './TeachingLint';
-import { linkerDiagnostics } from './LinkerCheck';
+import { linkerDiagnostics, missingEntryPoint } from './LinkerCheck';
 import { spelledFloating, spelledInteger } from './LiteralSpelling';
 import { JscppCheck, JscppWarning, jscppCheck } from './jscpp/JscppSyntax';
 import { libraryRecordTypes, typedefsForSyntaxCheck } from './library/types';
@@ -345,7 +345,7 @@ export class PlivetCPP14Interpreter extends Interpreter {
         programExpansions: local.prepared.expansions,
         programConstructs: local.constructs,
         linkerLints:
-          local.errors.length === 0 && local.parsed.tree !== null
+          local.errors.length === 0
             ? this.programLints(
                 local.parsed.tree,
                 code,
@@ -369,7 +369,7 @@ export class PlivetCPP14Interpreter extends Interpreter {
       programExpansions: program.prepared.expansions,
       programConstructs: program.constructs,
       linkerLints:
-        program.errors.length === 0 && program.parsed.tree !== null
+        program.errors.length === 0
           ? this.programLints(
               program.parsed.tree,
               linkedCode,
@@ -387,16 +387,25 @@ export class PlivetCPP14Interpreter extends Interpreter {
    * maps back to whichever file the reader has open.
    */
   private programLints(
-    tree: UniProgram,
+    tree: UniProgram | null,
     source: string,
     prepared: PreparedSource,
     unit?: PreprocessorUnit
   ): LintDiagnostic[] {
+    if (tree === null) {
+      // The grammar took the program and the mapper made no tree of it,
+      // which is what it does with nothing: a file that only declares an
+      // `enum` is empty by the time it is parsed. That is C, and a program
+      // without a `main`; starting it threw inside the mapper. Any other
+      // source there is no tree for is left as it was.
+      return /\bmain\b/.test(prepared.code) ? [] : [missingEntryPoint(unit)];
+    }
     this.libraryFunctions ??= PlivetCPP14Engine.libraryFunctionNames();
     return linkerDiagnostics(tree, {
       source,
       preprocessed: prepared.source,
       unit,
+      library: this.libraryFunctions,
     }).concat(programDiagnostics(tree, source, this.libraryFunctions));
   }
 

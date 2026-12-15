@@ -166,6 +166,9 @@ const syntaxErrorMessage = (
  * `mergedDefinition` is a program that is C and that a compiler builds,
  * which cannot be run here as C runs it. There is no execution to show for
  * that either, only a wrong one, and its message says whose limit it is.
+ *
+ * The last two are the linker's, which is as much a refusal as the
+ * compiler's: every file translates, and no program is made of them.
  */
 const REFUSING_RULES = new Set([
   'undeclared-identifier',
@@ -182,6 +185,13 @@ const REFUSING_RULES = new Set([
   // one name for both, so `pick()` in each file called the same function
   // and a program that prints 6 printed 8.
   'mergedDefinition',
+  // ld's "undefined reference": a function that is declared and called, or
+  // an `extern` object that is used, and that no file defines. The run
+  // reached the call, printed nothing and reported success.
+  'undefinedReference',
+  // No `main` for program startup to call. Starting one threw "No entry
+  // point", which a reader saw as buttons that did nothing.
+  'noEntryPoint',
 ]);
 
 const refusals = (analysis: SourceAnalysis): LintDiagnostic[] =>

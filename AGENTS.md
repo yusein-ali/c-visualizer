@@ -189,6 +189,15 @@ total on purpose; the comment in that file says what went wrong when it was not.
   are `mergedDefinition` instead. That one is refused as well, because the
   composed program has one name for both and would run wrongly, and its message
   says the program is valid C and the limit is c-visualizer's.
+- **Linking** — the same file refuses what ld refuses, and both rules are in
+  `REFUSING_RULES`. `undefinedReference` is a function that is declared and
+  used, or an `extern` object that is used, with no definition the using unit
+  can reach: none at all, one that is `static` in another `.c` file, or one in
+  a header nothing includes. `noEntryPoint` is a program with no `main`. A
+  refusal has to be right, so the rule is deliberately narrow: a function the C
+  library or the interpreter's own defines is never undefined (`int abs(int n);`
+  declared by hand links), and neither is a name that a parameter, a local or a
+  member declares as well, because the walk keeps no scopes.
 - **Stdin** — when the interpreter blocks on input, `debugState` becomes `'stdin'`, the
   Console's `textarea` becomes writable, and the line submitted with Enter comes back as
   `Request.stdinText`. The interpreter echoes what it reads into its own stdout, so the
