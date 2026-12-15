@@ -30,17 +30,13 @@ interface File {
 const quiet = async <T>(work: () => Promise<T> | T): Promise<T> => {
   const logged = console.log;
   const errored = console.error;
-  const asserted = console.assert;
   console.log = () => undefined;
   console.error = () => undefined;
-  // The engine asserts as it runs a program with two definitions of a name.
-  console.assert = () => undefined;
   try {
     return await work();
   } finally {
     console.log = logged;
     console.error = errored;
-    console.assert = asserted;
   }
 };
 
@@ -93,25 +89,6 @@ const refused = async (
       (error) => `${file.path}:${error.line} ${error.msg.split(':')[0]}`
     )
   );
-};
-
-/** What the program prints when it is let run. */
-const output = async (files: File[]): Promise<string> => {
-  const server = new Server();
-  const finished = new Promise<Response>((resolve) => {
-    server.onRunEvent = (_event, response) => resolve(response);
-  });
-  const response = await quiet(async () => {
-    const started = await server.send({
-      controlEvent: 'Exec',
-      sourcecode: files[0].text,
-      files,
-      entry: 'main.c',
-    });
-    return started.debugState === 'Executing' ? finished : started;
-  });
-  expect(response.fileErrors).toBeUndefined();
-  return response.output;
 };
 
 /** The whole sentence said at one place. */
@@ -577,8 +554,9 @@ describe('a .c file that another includes', () => {
 
 /**
  * The definitions the composed program has two of. A compiler refuses two
- * it finds in one program, and those refuse the run; two it keeps apart
- * are C, and are marked for what they are here - one name - and run.
+ * it finds in one program. Two it keeps apart are C, which a compiler
+ * builds and c-visualizer cannot run: it has one name for both. Either
+ * way the run is refused, and the second says whose limit it is.
  */
 describe('a function or an object written twice', () => {
   /** `main.c:3 [multipleDefinition] The function ...` for both rules. */
@@ -664,7 +642,16 @@ describe('a function or an object written twice', () => {
     expect(await refused(files)).toHaveLength(1);
   });
 
-  it('is C when each is `static` in a file of its own: marked, and run', async () => {
+  const limitation = (name: string, where: string, kind: string): string =>
+    'c-visualizer limitation, not an error in the program: a C compiler ' +
+    `would build this and it would run, because this \`${name}\` and the ` +
+    `one ${where} are two ${kind}s that never meet. c-visualizer runs all ` +
+    `the files as one program and has a single \`${name}\`, so it cannot ` +
+    'run them apart. Rename one of them to run it here.';
+
+  it('is C when each is `static` in a file of its own, and cannot be run here', async () => {
+    // C prints 6, from 1 + 1 and 2 + 2. With one `pick` and one `level`
+    // for both files, the composed program printed 8.
     const files = [
       {
         path: 'main.c',
@@ -676,20 +663,38 @@ describe('a function or an object written twice', () => {
       },
     ];
     expect(await written(files)).toEqual([
-      'helper.c:1 [mergedDefinition] To a compiler this `pick` and the one ' +
-        'on line 2 of main.c are two functions that never meet, but ' +
-        'c-visualizer runs all the files as one program and has a single ' +
-        '`pick`: every use of the name reaches the same definition. Rename ' +
-        'one of them.',
-      'helper.c:2 [mergedDefinition] To a compiler this `level` and the ' +
-        'one on line 3 of main.c are two objects that never meet, but ' +
-        'c-visualizer runs all the files as one program and has a single ' +
-        '`level`: every use of the name reaches the same definition. ' +
-        'Rename one of them.',
+      `helper.c:1 [mergedDefinition] ${limitation(
+        'pick',
+        'on line 2 of main.c',
+        'function'
+      )}`,
+      `helper.c:2 [mergedDefinition] ${limitation(
+        'level',
+        'on line 3 of main.c',
+        'object'
+      )}`,
     ]);
-    expect(await refused(files)).toEqual([]);
-    // What the mark is about: C prints 6, from 1 + 1 and 2 + 2.
-    expect(await output(files)).toBe('8\n');
+    for (const controlEvent of ['Start', 'Exec'] as const) {
+      expect(await refused(files, controlEvent)).toEqual([
+        'helper.c:1 c-visualizer limitation, not an error in the program',
+        'helper.c:2 c-visualizer limitation, not an error in the program',
+      ]);
+    }
+  });
+
+  it('runs once one of the two has a name of its own', async () => {
+    expect(
+      await refused([
+        {
+          path: 'main.c',
+          text: 'static int pick(void) { return 1; }\nint helper(void);\nint main(void) { return pick() + helper(); }\n',
+        },
+        {
+          path: 'helper.c',
+          text: 'static int choose(void) { return 2; }\nint helper(void) { return choose(); }\n',
+        },
+      ])
+    ).toEqual([]);
   });
 
   it('is C when one of them is in a header nothing includes', async () => {
@@ -701,13 +706,15 @@ describe('a function or an object written twice', () => {
       { path: 'unused.h', text: 'int limit = 3;\n' },
     ];
     expect(await written(files)).toEqual([
-      'main.c:1 [mergedDefinition] To a compiler this `limit` and the one ' +
-        'on line 1 of unused.h are two objects that never meet, but ' +
-        'c-visualizer runs all the files as one program and has a single ' +
-        '`limit`: every use of the name reaches the same definition. ' +
-        'Rename one of them.',
+      `main.c:1 [mergedDefinition] ${limitation(
+        'limit',
+        'on line 1 of unused.h',
+        'object'
+      )}`,
     ]);
-    expect(await refused(files)).toEqual([]);
+    expect(await refused(files)).toEqual([
+      'main.c:1 c-visualizer limitation, not an error in the program',
+    ]);
   });
 });
 

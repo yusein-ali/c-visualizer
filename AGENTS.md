@@ -186,7 +186,9 @@ total on purpose; the comment in that file says what went wrong when it was not.
   rule `multipleDefinition`, which is in `REFUSING_RULES` (`server.ts`): a
   compiler or a linker would make no binary, so Start and Exec are refused. Two
   definitions C keeps apart (a `static` helper named the same in two `.c` files)
-  are `mergedDefinition` instead, and only marked.
+  are `mergedDefinition` instead. That one is refused as well, because the
+  composed program has one name for both and would run wrongly, and its message
+  says the program is valid C and the limit is c-visualizer's.
 - **Stdin** — when the interpreter blocks on input, `debugState` becomes `'stdin'`, the
   Console's `textarea` becomes writable, and the line submitted with Enter comes back as
   `Request.stdinText`. The interpreter echoes what it reads into its own stdout, so the

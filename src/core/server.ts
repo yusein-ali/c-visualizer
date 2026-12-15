@@ -161,6 +161,11 @@ const syntaxErrorMessage = (
  * no implicit declaration of functions, and the run stopped at the call with
  * "This statement could not be executed". Reading through a `void *` is
  * the third: there is no type to read the object as.
+ *
+ * One of them is not a compiler's refusal but this interpreter's:
+ * `mergedDefinition` is a program that is C and that a compiler builds,
+ * which cannot be run here as C runs it. There is no execution to show for
+ * that either, only a wrong one, and its message says whose limit it is.
  */
 const REFUSING_RULES = new Set([
   'undeclared-identifier',
@@ -170,9 +175,13 @@ const REFUSING_RULES = new Set([
   // A name one translation unit defines twice, which the compiler refuses,
   // or two units each define, which the linker does: no binary is made.
   // The composed program has one of each and would run, as the program a
-  // compiler is given never does. Two definitions C keeps apart are another
-  // rule, `mergedDefinition`, and are only marked.
+  // compiler is given never does.
   'multipleDefinition',
+  // Two definitions of one name that C keeps apart: `static` in two `.c`
+  // files, or one in a header nothing includes. The composed program has
+  // one name for both, so `pick()` in each file called the same function
+  // and a program that prints 6 printed 8.
+  'mergedDefinition',
 ]);
 
 const refusals = (analysis: SourceAnalysis): LintDiagnostic[] =>

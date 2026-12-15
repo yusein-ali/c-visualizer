@@ -281,10 +281,12 @@ const neverMeet = (
 /**
  * The second and every later definition of one name.
  *
- * Two that a compiler would refuse are rule `multipleDefinition`, which
- * refuses the run. Two it would keep apart are `mergedDefinition`, which
- * does not: the program is C, and what is wrong is that the combined source
- * has one name where C has two, so every use reaches the same definition.
+ * Two that a compiler would refuse are rule `multipleDefinition`. Two it
+ * would keep apart are `mergedDefinition`: the program is C and a compiler
+ * would build it, and what is wrong is here - the combined source has one
+ * name where C has two, so every use reaches the same definition and the
+ * run would not be the program's. Both refuse the run, and the second says
+ * that the limit is c-visualizer's and not the program's.
  */
 const duplicates = (
   definitions: Definition[],
@@ -316,10 +318,12 @@ const duplicates = (
             rule: 'mergedDefinition',
             severity: 'error',
             message:
-              `To a compiler this ${name} and the one ${where} are two ` +
-              `${kind}s that never meet, but c-visualizer runs all the ` +
-              `files as one program and has a single ${name}: every use ` +
-              'of the name reaches the same definition. Rename one of them.',
+              'c-visualizer limitation, not an error in the program: a C ' +
+              'compiler would build this and it would run, because this ' +
+              `${name} and the one ${where} are two ${kind}s that never ` +
+              'meet. c-visualizer runs all the files as one program and ' +
+              `has a single ${name}, so it cannot run them apart. Rename ` +
+              'one of them to run it here.',
             ...definition.range,
           }
         : {
