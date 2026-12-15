@@ -175,6 +175,18 @@ total on purpose; the comment in that file says what went wrong when it was not.
   and `server.StepAll` are deliberate.
 - **Syntax check** — every edit schedules a debounced (1s, compare-then-run)
   `SyntaxCheck`; errors become `@codemirror/lint` diagnostics plus highlighted lines.
+- **Translation units** — the program that is checked and run is _composed_
+  ([src/core/executionSource.ts](src/core/executionSource.ts)): every file once,
+  headers first, each `#include "x.h"` dropped. What a compiler only finds by
+  reading a header as often as it is included — a header without an include
+  guard included twice (`redefinition of 'struct point'`), a definition in a
+  header that two `.c` files include (`multiple definition of 'limit'`) — is
+  counted by [src/interpreter/TranslationUnits.ts](src/interpreter/TranslationUnits.ts)
+  from a preprocessor trace of each unit (`readingsOf` in `preprocess.ts`). It is
+  rule `multipleDefinition`, which is in `REFUSING_RULES` (`server.ts`): a
+  compiler or a linker would make no binary, so Start and Exec are refused. Two
+  definitions C keeps apart (a `static` helper named the same in two `.c` files)
+  are `mergedDefinition` instead, and only marked.
 - **Stdin** — when the interpreter blocks on input, `debugState` becomes `'stdin'`, the
   Console's `textarea` becomes writable, and the line submitted with Enter comes back as
   `Request.stdinText`. The interpreter echoes what it reads into its own stdout, so the

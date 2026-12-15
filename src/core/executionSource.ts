@@ -33,7 +33,12 @@ const lineCount = (text: string): number =>
   (text.endsWith('\n') ? 1 : 0) +
   Number(process.env.OLD_LINECOUNT === '1');
 
-const isHeader = (path: string): boolean => /\.(h|hh|hpp|hxx)$/i.test(path);
+/**
+ * Whether a file is a header: read where another file includes it, and not
+ * compiled on its own. Every other file is a translation unit.
+ */
+export const isHeader = (path: string): boolean =>
+  /\.(h|hh|hpp|hxx)$/i.test(path);
 
 /**
  * The one translation unit unicoen can execute, and the map back to its files.

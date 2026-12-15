@@ -679,6 +679,55 @@ describe('findings in a file the reader is not editing', () => {
     controller.destroy();
   });
 
+  it('says a finding once when Start is refused for it', async () => {
+    // A rule that refuses the run holds its finding twice: the check's
+    // lint, and the refusal with the same sentence at the same place.
+    const { bus, published, host } = held();
+    const controller = new EditorController(host, {
+      bus,
+      client: checkingClient(() => ({
+        programLints: [{ path: 'helper.c', lints: [undeclared(1)] }],
+      })),
+      files: FILES,
+      entry: 'main.c',
+    });
+
+    controller.send('SyntaxCheck');
+    await Promise.resolve();
+    expect(latest(published)).toHaveLength(1);
+
+    const refusal = {
+      line: 1,
+      charPositionInLine: 2,
+      msg: 'nothing declares total',
+    };
+    controller.recieve({
+      output: '',
+      sourcecode: FILES[1].text,
+      debugState: 'Stop',
+      step: 0,
+      errors: [refusal],
+      fileErrors: [{ path: 'helper.c', errors: [refusal] }],
+      diagnosticPath: 'helper.c',
+      model: emptyStepModel(),
+      expansions: [],
+      constructs: [],
+      lints: [],
+    });
+
+    expect(latest(published)).toEqual([
+      {
+        severity: 'error',
+        origin: 'local',
+        path: 'helper.c',
+        line: 1,
+        column: 2,
+        message: 'nothing declares total',
+      },
+    ]);
+    controller.destroy();
+  });
+
   it('keeps them while the reader edits another file', async () => {
     const { bus, published, host } = held();
     const controller = new EditorController(host, {

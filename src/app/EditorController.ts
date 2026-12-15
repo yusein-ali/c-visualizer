@@ -2497,12 +2497,11 @@ export class EditorController {
     );
     const showsRuntime = this.activePath === this.entryPath;
     const local = this.localFindings.get(this.activePath);
-    const program = this.programFindings.get(this.activePath);
     this.editor.debug.showDiagnostics(
       this.editor.view,
       this.errorsIn(this.activePath),
       (local?.lints ?? [])
-        .concat(program?.lints ?? [])
+        .concat(this.programLintsIn(this.activePath))
         .concat(showsRuntime ? this.runtimeLints : [])
         .concat(external)
     );
@@ -2531,6 +2530,33 @@ export class EditorController {
     return local.length === 0
       ? (this.programFindings.get(path)?.errors ?? [])
       : local;
+  }
+
+  /**
+   * What the whole-program rules found in one file, less what a refused
+   * start is saying there already.
+   *
+   * A rule that refuses the run is heard twice: the background check holds
+   * its finding as a lint, and the refusal brings the same sentence back as
+   * an error at the same place. Both were drawn, so a header that defined
+   * six things twice was twelve rows after Start. The refusal is the one
+   * that stays, as it is for the parser's errors in `errorsIn`.
+   */
+  private programLintsIn(path: string): TeachingDiagnostic[] {
+    const lints = this.programFindings.get(path)?.lints ?? [];
+    const refused = this.preflightErrors.get(path);
+    if (typeof refused === 'undefined') {
+      return lints;
+    }
+    return lints.filter(
+      (lint) =>
+        !refused.some(
+          (error) =>
+            error.line === lint.line &&
+            error.charPositionInLine === lint.column &&
+            error.msg === lint.message
+        )
+    );
   }
 
   /**
@@ -2591,7 +2617,7 @@ export class EditorController {
       entries.push(...syntax(path, this.errorsIn(path)));
       entries.push(
         ...teaching(path, 'local', this.localFindings.get(path)?.lints ?? []),
-        ...teaching(path, 'local', this.programFindings.get(path)?.lints ?? [])
+        ...teaching(path, 'local', this.programLintsIn(path))
       );
     }
     entries.push(...teaching(this.entryPath, 'local', this.runtimeLints));

@@ -93,6 +93,40 @@ export interface PreprocessorUnit {
   files: readonly PreprocessorFile[];
 }
 
+/**
+ * One reading of a file while a translation unit is preprocessed: the
+ * unit's own file, or a file an `#include` brought into it.
+ *
+ * A compiler reads a header every time it is included, and what it keeps of
+ * it each time is decided there and then - by the include guard, if the
+ * header has one. The composed program cannot show that, because it holds
+ * every file once; `readingsOf` reads a unit the way a compiler does and
+ * says what was kept.
+ */
+export interface Reading {
+  /** The file read, named as the program names it. */
+  path: string;
+  /**
+   * The `#include`s that lead to it from the unit's own file, outermost
+   * first, each with the line it is written on. Empty for the unit's file.
+   */
+  via: { path: string; line: number }[];
+  /**
+   * The lines of the file that reached the compiler in this reading - not
+   * a directive, and in no group that was skipped - by 1-based line, each
+   * with its place in the order the unit was read.
+   */
+  kept: Map<number, number>;
+}
+
+/**
+ * How many readings one unit may have. A header without a guard that is
+ * included twice by each of twenty others would be read a million times;
+ * past this nothing more is followed, and what was found by then is enough
+ * to say what is wrong.
+ */
+const READING_LIMIT = 500;
+
 const includedFile = (
   files: readonly PreprocessorFile[],
   includingPath: string,
@@ -431,6 +465,19 @@ class Preprocessor {
   private reading = new Set<string>();
   /** The file being read, which a quoted `#include` is looked for beside. */
   private path = '';
+  /** The files that said `#pragma once`, which are read once however often named. */
+  private once = new Set<string>();
+  /**
+   * Every reading of the unit being traced, or null when the pass is not a
+   * trace: see `trace`.
+   */
+  private readings: Reading[] | null = null;
+  /** The reading whose lines are being kept, in a trace. */
+  private current: Reading | null = null;
+  /** The `#include`s open above the file being read, outermost first. */
+  private via: { path: string; line: number }[] = [];
+  /** How many lines the trace has kept, which orders them. */
+  private keptLines = 0;
   /**
    * Where a macro's own trouble is reported: at the use being expanded, or
    * at the directive whose operand it is in. A macro inside another's
@@ -484,6 +531,37 @@ class Preprocessor {
       errors: this.errors.sort(inOrder),
       warnings: this.warnings.sort(inOrder),
     };
+  }
+
+  /**
+   * Reads one translation unit as a compiler does, and says what it read:
+   * the unit's own file, and every file of the program an `#include` names,
+   * where it is named and as often as it is named. Each is read with the
+   * macros defined by then, so a header's include guard keeps its second
+   * reading out and a header without one is kept twice.
+   *
+   * Nothing is reported and no text is produced. The composed program is
+   * what is checked and run; this is only what it cannot say about itself.
+   */
+  public trace(files: readonly PreprocessorFile[], unit: string): Reading[] {
+    const own = files.find(
+      (file) => normalizedPath(file.path) === normalizedPath(unit)
+    );
+    if (typeof own === 'undefined') {
+      return [];
+    }
+    this.files = files;
+    this.ownPaths = new Set();
+    this.path = own.path;
+    this.current = { path: own.path, via: [], kept: new Map() };
+    this.readings = [this.current];
+    // A unit that includes itself is not read again inside itself.
+    this.reading.add(normalizedPath(own.path));
+    this.silent += 1;
+    const lines = own.text.split('\n');
+    this.runFile(lines, 0, lines.length, []);
+    this.silent -= 1;
+    return this.readings;
   }
 
   /**
@@ -547,7 +625,14 @@ class Preprocessor {
         out.push('');
         continue;
       }
+      const first = i;
       i = this.expandLines(lines, i, to, out);
+      if (this.current !== null) {
+        for (let kept = first; kept <= i; kept += 1) {
+          this.current.kept.set(kept - from + 1, this.keptLines);
+          this.keptLines += 1;
+        }
+      }
     }
     // Said where the conditional began, as gcc says it, and named for the
     // group the file ended in: `unterminated #else`.
@@ -813,6 +898,9 @@ class Preprocessor {
         // `#` alone is the null directive (6.10.7), and `# 12 "main.c"` is
         // how a preprocessor's own output marks a line; anything else is
         // not a directive, and gcc says so only in a group that is kept.
+        if (activeBefore && keyword === 'pragma' && /^once\b/.test(rest)) {
+          this.once.add(normalizedPath(this.path));
+        }
         if (
           activeBefore &&
           text !== '' &&
@@ -895,7 +983,7 @@ class Preprocessor {
         ? includedFile(this.files, this.path, name)
         : undefined;
     if (typeof own !== 'undefined') {
-      this.readHeader(own);
+      this.readHeader(own, lineNumber);
       return;
     }
     if (name.trim() === 'assert.h') {
@@ -918,10 +1006,19 @@ class Preprocessor {
    *
    * Only the definitions are taken. Nothing the header contains is written
    * out, marked or reported: it has a tab and a check of its own.
+   *
+   * In a trace (`trace`) no file is part of the text, so every `#include`
+   * of one of the program's comes here, and each is a reading of its own:
+   * which of its lines were kept is what the trace is for.
    */
-  private readHeader(file: PreprocessorFile) {
+  private readHeader(file: PreprocessorFile, lineNumber: number) {
     const path = normalizedPath(file.path);
-    if (this.ownPaths.has(path) || this.reading.has(path)) {
+    if (
+      this.ownPaths.has(path) ||
+      this.reading.has(path) ||
+      this.once.has(path) ||
+      (this.readings !== null && this.readings.length >= READING_LIMIT)
+    ) {
       return;
     }
     // Everything that is about the including file's own lines is put aside
@@ -934,7 +1031,17 @@ class Preprocessor {
       literalContinues: this.literalContinues,
       expansions: this.expansions,
       at: this.at,
+      current: this.current,
     };
+    if (this.readings !== null) {
+      this.via.push({ path: this.path, line: lineNumber });
+      this.current = {
+        path: file.path,
+        via: this.via.slice(),
+        kept: new Map(),
+      };
+      this.readings.push(this.current);
+    }
     this.path = file.path;
     this.conditionals = [];
     this.inBlockComment = false;
@@ -954,7 +1061,11 @@ class Preprocessor {
       literalContinues: this.literalContinues,
       expansions: this.expansions,
       at: this.at,
+      current: this.current,
     } = including);
+    if (this.readings !== null) {
+      this.via.pop();
+    }
   }
 
   /**
@@ -2523,6 +2634,18 @@ export function preprocessSource(
 
 export function preprocess(code: string): string {
   return preprocessSource(code).code;
+}
+
+/**
+ * Every reading of a file while the translation unit `unit` is
+ * preprocessed, in the order they begin: the unit's own file first. See
+ * `Reading`.
+ */
+export function readingsOf(
+  files: readonly PreprocessorFile[],
+  unit: string
+): Reading[] {
+  return new Preprocessor().trace(files, unit);
 }
 
 /**

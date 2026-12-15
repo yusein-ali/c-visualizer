@@ -167,6 +167,12 @@ const REFUSING_RULES = new Set([
   'implicit-function-declaration',
   // `*p` and `p[i]` on a `void *`: gcc's "invalid use of void expression".
   'void-dereference',
+  // A name one translation unit defines twice, which the compiler refuses,
+  // or two units each define, which the linker does: no binary is made.
+  // The composed program has one of each and would run, as the program a
+  // compiler is given never does. Two definitions C keeps apart are another
+  // rule, `mergedDefinition`, and are only marked.
+  'multipleDefinition',
 ]);
 
 const refusals = (analysis: SourceAnalysis): LintDiagnostic[] =>

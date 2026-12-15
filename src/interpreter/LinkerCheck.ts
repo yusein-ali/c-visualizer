@@ -1,3 +1,4 @@
+import { UniClassDec } from 'unicoen.ts/dist/node/UniClassDec';
 import { UniFunctionDec } from 'unicoen.ts/dist/node/UniFunctionDec';
 import { UniMethodCall } from 'unicoen.ts/dist/node/UniMethodCall';
 import { UniIdent } from 'unicoen.ts/dist/node/UniIdent';
@@ -5,6 +6,13 @@ import { UniNode } from 'unicoen.ts/dist/node/UniNode';
 import { UniVariableDec } from 'unicoen.ts/dist/node/UniVariableDec';
 import { UniParam } from 'unicoen.ts/dist/node/UniParam';
 import { LintDiagnostic, LintRange } from './TeachingLint';
+import type { PreprocessorUnit } from './preprocess';
+import {
+  Defined,
+  typeDefinitions,
+  unitDefinitions,
+  UnitDefinitions,
+} from './TranslationUnits';
 
 /**
  * Linkage and program-structure checks over the visualizer's combined source.
@@ -22,13 +30,33 @@ import { LintDiagnostic, LintRange } from './TeachingLint';
  * would teach a reader to distrust the linter. The program rule
  * `implicit-function-declaration` (`TeachingLint.ts`) asks it knowing the
  * library.
+ *
+ * The combined source holds every file once, so a definition that is only
+ * multiple because a header is read more than once - twice by one file, or
+ * once by each of two - is not two definitions here. Those are counted by
+ * `TranslationUnits.ts`, from what this walk finds file scope to define.
  */
+
+/**
+ * What the walk cannot know from the tree: the text the tree was parsed
+ * from, before and after preprocessing, and the files it is composed of.
+ */
+export interface LinkedSource {
+  /** The program as written: every file, composed. */
+  source: string;
+  /** The same lines after the preprocessor has been over them. */
+  preprocessed: string;
+  /** The files it is made of, and every file the program has. */
+  unit?: PreprocessorUnit;
+}
 
 /** A name defined at file scope, and where. */
 interface Definition {
   name: string;
   line: number;
   range: LintRange;
+  /** The same definition as a translation unit is counted by. */
+  defined?: Defined;
 }
 
 const rangeOf = (node: any): LintRange | null => {
@@ -70,20 +98,54 @@ interface Scan {
   objects: Definition[];
   /** Every call through a plain name, with where it is written. */
   calls: { name: string; range: LintRange }[];
+  /**
+   * Every function and object file scope defines, tentative definitions
+   * included, each at its name: what a translation unit is counted by.
+   */
+  defined: Defined[];
 }
+
+/**
+ * Where `name` is written in a declaration that begins at `range`: the tree
+ * gives a function the range of its whole definition, and an object's
+ * begins at the stars of its declarator. The name is the first place it is
+ * spelled from there on, within the lines the declaration takes.
+ */
+const nameIn = (
+  lines: string[],
+  range: LintRange,
+  name: string
+): { line: number; column: number } => {
+  for (let line = range.line; line <= range.endLine; line += 1) {
+    const text = lines[line - 1] ?? '';
+    let at = text.indexOf(name, line === range.line ? range.column : 0);
+    while (at !== -1) {
+      const before = at === 0 ? '' : text[at - 1];
+      const after = text[at + name.length] ?? '';
+      if (!/\w/.test(before) && !/\w/.test(after)) {
+        return { line, column: at };
+      }
+      at = text.indexOf(name, at + 1);
+    }
+  }
+  return { line: range.line, column: range.column };
+};
 
 /**
  * One walk over the tree. A linker check is not a walk with scope like the
  * teaching rules are - it is a question about the file as a whole - so the
  * facts are gathered first and judged afterwards.
  */
-function scan(root: UniNode): Scan {
+function scan(root: UniNode, lines: string[]): Scan {
   const found: Scan = {
     definitions: [],
     prototypes: new Map(),
     objects: [],
     calls: [],
+    defined: [],
   };
+  const modifiersOf = (node: any): string[] =>
+    Array.isArray(node.modifiers) ? node.modifiers.map(String) : [];
   const visit = (node: any, depth: number): void => {
     if (node === null || typeof node !== 'object') {
       return;
@@ -101,7 +163,20 @@ function scan(root: UniNode): Scan {
       if (range !== null) {
         const entry = { name: node.name, line: range.line, range };
         if (hasBody(node)) {
-          found.definitions.push(entry);
+          const modifiers = modifiersOf(node);
+          const defined: Defined = {
+            kind: 'function',
+            name: node.name,
+            ...nameIn(lines, range, node.name),
+            oncePerUnit: true,
+            // An `inline` definition without `extern` is not an external
+            // definition (C11 6.7.4p7), and a `static` one has no linkage
+            // outside its unit: a header may hold either.
+            oncePerProgram:
+              !modifiers.includes('static') && !modifiers.includes('inline'),
+          };
+          found.definitions.push({ ...entry, defined });
+          found.defined.push(defined);
         } else if (!found.prototypes.has(node.name)) {
           found.prototypes.set(node.name, entry);
         }
@@ -117,16 +192,35 @@ function scan(root: UniNode): Scan {
       !(node instanceof UniParam) &&
       depth === 0
     ) {
+      const modifiers = modifiersOf(node);
       for (const variable of (node.variables ?? []) as any[]) {
         const range = rangeOf(variable) ?? rangeOf(node);
         const name = withoutStars(variable.name);
-        if (
-          range !== null &&
-          name !== '' &&
-          variable.value !== null &&
-          typeof variable.value !== 'undefined'
-        ) {
-          found.objects.push({ name, line: range.line, range });
+        const initialized =
+          variable.value !== null && typeof variable.value !== 'undefined';
+        if (range === null || name === '') {
+          continue;
+        }
+        // What a unit is counted by also has the tentative definitions,
+        // `int count;`, which one unit may repeat and two may not share. A
+        // `typedef` declares no object, and `extern` without an initializer
+        // only says that one exists.
+        const defined: Defined | undefined =
+          !modifiers.includes('typedef') &&
+          (initialized || !modifiers.includes('extern'))
+            ? {
+                kind: 'object',
+                name,
+                ...nameIn(lines, range, name),
+                oncePerUnit: initialized,
+                oncePerProgram: !modifiers.includes('static'),
+              }
+            : undefined;
+        if (typeof defined !== 'undefined') {
+          found.defined.push(defined);
+        }
+        if (initialized) {
+          found.objects.push({ name, line: range.line, range, defined });
         }
       }
     }
@@ -137,9 +231,12 @@ function scan(root: UniNode): Scan {
         found.calls.push({ name, range });
       }
     }
+    // The members of a structure are declarations too, and no more at file
+    // scope than a function's locals are: `int x;` in a body is no object.
+    const inside = isFunction || node instanceof UniClassDec;
     for (const field of Array.from(node.fields.keys()) as string[]) {
       if (field !== 'comments' && field !== 'codeRange') {
-        visit(node[field], isFunction ? depth + 1 : depth);
+        visit(node[field], inside ? depth + 1 : depth);
       }
     }
   };
@@ -147,11 +244,52 @@ function scan(root: UniNode): Scan {
   return found;
 }
 
-/** The second and every later definition of one name. */
+/**
+ * Whether a compiler and a linker never find two definitions of one name
+ * in the same place, though the combined source has both.
+ *
+ * They meet when one translation unit keeps both, which the compiler
+ * refuses, or when two units each keep one and both have external linkage,
+ * which the linker refuses. Otherwise C has no quarrel with them: a
+ * `static` helper named the same in two `.c` files is two functions, and a
+ * definition in a header nothing includes is in no program at all.
+ */
+const neverMeet = (
+  earlier: Definition,
+  later: Definition,
+  units: UnitDefinitions
+): boolean => {
+  if (
+    typeof earlier.defined === 'undefined' ||
+    typeof later.defined === 'undefined'
+  ) {
+    return false;
+  }
+  const first = units.unitsOf(earlier.defined);
+  const second = units.unitsOf(later.defined);
+  if (first.some((unit) => second.includes(unit))) {
+    return false;
+  }
+  return !(
+    earlier.defined.oncePerProgram &&
+    later.defined.oncePerProgram &&
+    first.length > 0 &&
+    second.length > 0
+  );
+};
+
+/**
+ * The second and every later definition of one name.
+ *
+ * Two that a compiler would refuse are rule `multipleDefinition`, which
+ * refuses the run. Two it would keep apart are `mergedDefinition`, which
+ * does not: the program is C, and what is wrong is that the combined source
+ * has one name where C has two, so every use reaches the same definition.
+ */
 const duplicates = (
   definitions: Definition[],
-  rule: string,
-  kind: string
+  kind: 'function' | 'object',
+  units?: UnitDefinitions
 ): LintDiagnostic[] => {
   const first = new Map<string, Definition>();
   const said: LintDiagnostic[] = [];
@@ -161,15 +299,39 @@ const duplicates = (
       first.set(definition.name, definition);
       continue;
     }
-    said.push({
-      rule,
-      severity: 'error',
-      message:
-        `${kind} \`${definition.name}\` is defined more than once; the first ` +
-        `definition is on line ${earlier.line}. Only one definition with ` +
-        'that identifier is permitted here.',
-      ...definition.range,
-    });
+    // The tree's lines are the combined source's, and a reader's are the
+    // file's: after a header of ninety lines, line 2 of `main.c` is line 92.
+    const there = units?.locate(earlier.line);
+    const here = units?.locate(definition.line);
+    const where =
+      typeof there === 'undefined' || typeof here === 'undefined'
+        ? `on line ${earlier.line}`
+        : there.path === here.path
+          ? `on line ${there.line}`
+          : `on line ${there.line} of ${there.path}`;
+    const name = `\`${definition.name}\``;
+    said.push(
+      typeof units !== 'undefined' && neverMeet(earlier, definition, units)
+        ? {
+            rule: 'mergedDefinition',
+            severity: 'error',
+            message:
+              `To a compiler this ${name} and the one ${where} are two ` +
+              `${kind}s that never meet, but c-visualizer runs all the ` +
+              `files as one program and has a single ${name}: every use ` +
+              'of the name reaches the same definition. Rename one of them.',
+            ...definition.range,
+          }
+        : {
+            rule: 'multipleDefinition',
+            severity: 'error',
+            message:
+              `The ${kind} ${name} is defined more than once; the first ` +
+              `definition is ${where}. Only one definition with that ` +
+              'identifier is permitted here.',
+            ...definition.range,
+          }
+    );
   }
   return said;
 };
@@ -180,11 +342,27 @@ const duplicates = (
  * nothing here offers a fix, because none of the three has one edit that is
  * certainly the right one.
  */
-export function linkerDiagnostics(root: UniNode): LintDiagnostic[] {
-  const found = scan(root);
+export function linkerDiagnostics(
+  root: UniNode,
+  linked?: LinkedSource
+): LintDiagnostic[] {
+  const found = scan(root, (linked?.source ?? '').split('\n'));
+  const units =
+    typeof linked === 'undefined'
+      ? undefined
+      : unitDefinitions(
+          found.defined.concat(
+            typeDefinitions(linked.preprocessed, linked.source)
+          ),
+          linked.source,
+          linked.unit
+        );
   const diagnostics: LintDiagnostic[] = [
-    ...duplicates(found.definitions, 'multipleDefinition', 'The function'),
-    ...duplicates(found.objects, 'multipleDefinition', 'The object'),
+    ...duplicates(found.definitions, 'function', units),
+    ...duplicates(found.objects, 'object', units),
+    // What is defined once here and more than once to a compiler, which
+    // reads a header as often as it is included.
+    ...(units?.diagnostics ?? []),
   ];
 
   const defined = new Set(found.definitions.map((one) => one.name));

@@ -346,7 +346,12 @@ export class PlivetCPP14Interpreter extends Interpreter {
         programConstructs: local.constructs,
         linkerLints:
           local.errors.length === 0 && local.parsed.tree !== null
-            ? this.programLints(local.parsed.tree, code)
+            ? this.programLints(
+                local.parsed.tree,
+                code,
+                local.prepared,
+                units.linked ?? units.local
+              )
             : [],
       };
     }
@@ -365,7 +370,12 @@ export class PlivetCPP14Interpreter extends Interpreter {
       programConstructs: program.constructs,
       linkerLints:
         program.errors.length === 0 && program.parsed.tree !== null
-          ? this.programLints(program.parsed.tree, linkedCode)
+          ? this.programLints(
+              program.parsed.tree,
+              linkedCode,
+              program.prepared,
+              units.linked
+            )
           : [],
     };
   }
@@ -376,11 +386,18 @@ export class PlivetCPP14Interpreter extends Interpreter {
    * declared. Both carry the linked source's coordinates, which `server.ts`
    * maps back to whichever file the reader has open.
    */
-  private programLints(tree: UniProgram, source: string): LintDiagnostic[] {
+  private programLints(
+    tree: UniProgram,
+    source: string,
+    prepared: PreparedSource,
+    unit?: PreprocessorUnit
+  ): LintDiagnostic[] {
     this.libraryFunctions ??= PlivetCPP14Engine.libraryFunctionNames();
-    return linkerDiagnostics(tree).concat(
-      programDiagnostics(tree, source, this.libraryFunctions)
-    );
+    return linkerDiagnostics(tree, {
+      source,
+      preprocessed: prepared.source,
+      unit,
+    }).concat(programDiagnostics(tree, source, this.libraryFunctions));
   }
 
   private analyzeSource(
@@ -595,7 +612,11 @@ export class PlivetCPP14Interpreter extends Interpreter {
   getLinkerLints(code: string): LintDiagnostic[] {
     const prepared = this.prepare(code);
     try {
-      return this.programLints(this.mapper.parseToUniTree(prepared.code), code);
+      return this.programLints(
+        this.mapper.parseToUniTree(prepared.code),
+        code,
+        prepared
+      );
     } catch {
       return [];
     }
