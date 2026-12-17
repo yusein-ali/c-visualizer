@@ -37,8 +37,14 @@ function addPositionInfo(r){
 //  A.2.4  External definitions
 //-------------------------------------------------------------------------
 
+// PLIVET: a file may declare nothing. A header that holds only macros -
+// `log.h` with a `LOG` for each side of `#ifdef DEBUG` - is nothing but
+// blank lines and comments once the preprocessor has read it, and upstream's
+// `ExternalDeclaration+` refused its tab with "unexpected end of file" on
+// the line after its last. gcc compiles an empty file, and only says under
+// -pedantic that ISO C forbids an empty translation unit.
 TranslationUnit
-    = Spacing a:ExternalDeclaration+ EOT {return addPositionInfo({type:'TranslationUnit', ExternalDeclarations: a});}
+    = Spacing a:ExternalDeclaration* EOT {return addPositionInfo({type:'TranslationUnit', ExternalDeclarations: a});}
     ;
 
 // PLIVET: a bare `;` at file scope is legal C, and PLIVET emits them itself -

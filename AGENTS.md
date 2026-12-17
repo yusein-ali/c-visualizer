@@ -177,7 +177,16 @@ total on purpose; the comment in that file says what went wrong when it was not.
   `SyntaxCheck`; errors become `@codemirror/lint` diagnostics plus highlighted lines.
 - **Translation units** — the program that is checked and run is _composed_
   ([src/core/executionSource.ts](src/core/executionSource.ts)): every file once,
-  headers first, each `#include "x.h"` dropped. What a compiler only finds by
+  headers first, each `#include "x.h"` dropped. That is the order of the text,
+  not the order it is read in: the preprocessor (`Preprocessor.run` in
+  `preprocess.ts`) starts every `.c` file from the predefined macros alone and
+  reads a header where the first `#include` of it is met, with what is defined
+  by then, so a `#define DEBUG` above `#include "log.h"` decides the header's
+  `#ifdef DEBUG`. A later `#include` of a header that is written out already
+  takes only its macros. `__LINE__` counts from the top of its own file. What
+  the composed program cannot hold is a header whose declarations differ from
+  one `.c` file to the next: it has the header once, as its first reader read
+  it. What a compiler only finds by
   reading a header as often as it is included — a header without an include
   guard included twice (`redefinition of 'struct point'`), a definition in a
   header that two `.c` files include (`multiple definition of 'limit'`) — is

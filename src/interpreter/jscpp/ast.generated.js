@@ -794,13 +794,9 @@ module.exports = (function() {
       if (s1 !== peg$FAILED) {
         s2 = [];
         s3 = peg$parseExternalDeclaration();
-        if (s3 !== peg$FAILED) {
-          while (s3 !== peg$FAILED) {
-            s2.push(s3);
-            s3 = peg$parseExternalDeclaration();
-          }
-        } else {
-          s2 = peg$FAILED;
+        while (s3 !== peg$FAILED) {
+          s2.push(s3);
+          s3 = peg$parseExternalDeclaration();
         }
         if (s2 !== peg$FAILED) {
           s3 = peg$parseEOT();

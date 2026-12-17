@@ -478,9 +478,10 @@ describe('a program with no main', () => {
     expect(await refused(files)).toEqual([]);
   });
 
-  it('leaves an empty editor to the parser', async () => {
-    expect(await refused(one(''))).toEqual([
-      'main.c:1 line 1:0 unexpected end of file',
-    ]);
+  it('is an empty editor', async () => {
+    // The grammar wanted a declaration, and said "unexpected end of file"
+    // of an editor with nothing in it. A file may declare nothing - a
+    // header of macros does - so what is wrong here is what ld says.
+    expect(await refused(one(''))).toEqual([`main.c:1 ${SAID}`]);
   });
 });

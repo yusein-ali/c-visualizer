@@ -821,6 +821,46 @@ describe('a file checked on its own', () => {
   });
 });
 
+describe('a file that declares nothing', () => {
+  // What is left of a header of macros once the preprocessor has read it is
+  // blank lines and its comment, and the grammar wanted a declaration: the
+  // tab of `log.h` said "unexpected end of file" on the line after its last.
+  const LOG_H =
+    '/* log.h: the logging macro. */\n#ifndef LOG_H\n#define LOG_H\n' +
+    '#include <stdio.h>\n#ifdef DEBUG\n' +
+    '#define LOG(...) do { printf(__VA_ARGS__); } while (0)\n#else\n' +
+    '#define LOG(...) do { } while (0)\n#endif\n#endif\n';
+  const MAIN_C =
+    '#define DEBUG\n#include "log.h"\n' +
+    'int main(void)\n{\n\tLOG("ran\\n");\n\treturn 0;\n}\n';
+
+  it('is not refused where it is a header of macros', async () => {
+    const files = [
+      { path: 'main.c', text: MAIN_C },
+      { path: 'log.h', text: LOG_H },
+    ];
+    for (const active of ['main.c', 'log.h']) {
+      const response = await check(files, active);
+      expect(response.errors).toEqual([]);
+      expect(response.programErrors).toEqual([]);
+    }
+    expect(
+      (await exec(MAIN_C.replace('#include "log.h"\n', LOG_H))).output
+    ).toBe('ran\n');
+  });
+
+  it('has no main to run where it is the program', async () => {
+    // What ld says of it, and no longer a syntax error on its last line.
+    for (const text of ['', '/* nothing yet */\n', '#define LIMIT 3\n']) {
+      const files = [{ path: 'main.c', text }];
+      expect((await check(files)).errors).toEqual([]);
+      expect(await refusal(files)).toEqual([
+        expect.stringMatching(/^main\.c:1 undefined reference to 'main'/),
+      ]);
+    }
+  });
+});
+
 describe('the syntax check', () => {
   it('says what the preprocessor refused before what the parser did', () => {
     const errors = new PlivetCPP14Interpreter().checkSyntaxError(

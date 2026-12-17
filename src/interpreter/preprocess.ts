@@ -53,6 +53,7 @@
  * expands headers supplied in PLIVET's named source set.
  */
 
+import { isHeader } from '../core/executionSource';
 import { Expansion } from './Expansion';
 
 /** One named source available to a local `#include`. */
@@ -431,8 +432,9 @@ interface ConditionalFrame {
 /** What an `#if` has wrong with it, in gcc's words. */
 class ExpressionError extends Error {}
 
-class Preprocessor {
-  private macros = new Map<string, Macro>([
+/** The macros a translation unit begins with, before its first line. */
+const initialMacros = (): Map<string, Macro> =>
+  new Map<string, Macro>([
     ...Object.entries(PREDEFINED).map(
       ([name, { params, body }]): [string, Macro] => [
         name,
@@ -444,6 +446,26 @@ class Preprocessor {
       { params: null, variadic: false, body, predefined: true },
     ]),
   ]);
+
+/**
+ * One file of the text being preprocessed: where its lines are, and what
+ * became of them once it has been read.
+ */
+interface Part {
+  path: string;
+  /** The path as `#include` finds it. */
+  key: string;
+  /** Its lines are `lines[from]` up to `lines[to]`. */
+  from: number;
+  to: number;
+  /** Its lines as written out, or null while nothing has read it yet. */
+  out: string[] | null;
+  /** What was replaced in it, when it was written. */
+  expansions: Expansion[];
+}
+
+class Preprocessor {
+  private macros = initialMacros();
   private conditionals: ConditionalFrame[] = [];
   private inBlockComment = false;
   /** Where the comment `inBlockComment` is about opened, to say it never closed. */
@@ -459,10 +481,27 @@ class Preprocessor {
   private warnings: DirectiveWarning[] = [];
   /** Every source the program has, or null when nobody said. */
   private files: readonly PreprocessorFile[] | null = null;
-  /** The files the text itself is made of, by normalized path. */
-  private ownPaths = new Set<string>();
+  /** The lines of the text itself. */
+  private lines: string[] = [];
+  /** The files the text itself is made of, in the order it holds them. */
+  private parts: Part[] = [];
+  /** The files of the text being written out, innermost last. */
+  private writing = new Set<string>();
   /** The headers being read for their definitions, innermost last. */
   private reading = new Set<string>();
+  /**
+   * Above zero while the file being read is not part of the text, so a
+   * line of it is not a line a macro can be said to be defined on.
+   */
+  private foreign = 0;
+  /** How often a file of the text was read again for its definitions. */
+  private rereadings = 0;
+  /**
+   * How many lines of the text come before the file being read, which is
+   * what `__LINE__` leaves out: a line is counted from the top of its own
+   * file, and `main.c` is not at the top of the composed program.
+   */
+  private linesBefore = 0;
   /** The file being read, which a quoted `#include` is looked for beside. */
   private path = '';
   /** The files that said `#pragma once`, which are read once however often named. */
@@ -503,34 +542,98 @@ class Preprocessor {
     warnings: DirectiveWarning[];
   } {
     const lines = code.split('\n');
-    const out: string[] = [];
+    this.lines = lines;
     this.files = unit?.files ?? null;
     const segments = unit?.segments ?? [];
-    this.ownPaths = new Set(
-      segments.map((segment) => normalizedPath(segment.path))
-    );
     const files =
       segments.length === 0 ? [{ path: '', firstLine: 1 }] : segments;
-    files.forEach((file, index) => {
+    this.parts = files.map((file, index) => {
       const next = files[index + 1];
-      const from = index === 0 ? 0 : Math.min(file.firstLine - 1, lines.length);
-      const to =
-        typeof next === 'undefined'
-          ? lines.length
-          : Math.min(next.firstLine - 1, lines.length);
-      this.path = file.path;
-      this.runFile(lines, from, to, out);
+      return {
+        path: file.path,
+        key: normalizedPath(file.path),
+        from: index === 0 ? 0 : Math.min(file.firstLine - 1, lines.length),
+        to:
+          typeof next === 'undefined'
+            ? lines.length
+            : Math.min(next.firstLine - 1, lines.length),
+        out: null,
+        expansions: [],
+      };
     });
+    // In the order a compiler reads them, which is not the order the text
+    // holds them in. The composed program has its headers first, and a
+    // header read there is read before anything is defined: `#ifdef DEBUG`
+    // in `log.h` was false under a `main.c` that begins `#define DEBUG` and
+    // then includes it. So the translation units are read, each from
+    // nothing as a compiler starts each, and a header is read where the
+    // first `#include` of it is met (`readHeader`), with what is defined by
+    // then. Whatever nothing included is read on its own afterwards.
+    for (const headers of [false, true]) {
+      for (const part of this.parts) {
+        if (part.out === null && (headers || !isHeader(part.path))) {
+          this.macros = initialMacros();
+          this.once = new Set();
+          this.writePart(part);
+        }
+      }
+    }
     // In the order a reader meets them: an `#if` nobody closed is only known
     // at the end of its file, and is about a line near the top of it.
     const inOrder = (a: DirectiveError, b: DirectiveError): number =>
       a.line - b.line || a.column - b.column;
     return {
-      code: out.join('\n'),
-      expansions: this.expansions,
+      code: this.parts.flatMap((part) => part.out ?? []).join('\n'),
+      expansions: this.parts.flatMap((part) => part.expansions),
       errors: this.errors.sort(inOrder),
       warnings: this.warnings.sort(inOrder),
     };
+  }
+
+  /**
+   * Writes one file of the text out, where the text holds it, and keeps
+   * what was replaced in it with it: the files are read in a compiler's
+   * order and reported in the text's.
+   *
+   * Everything that is about the lines of the file that includes it is put
+   * aside and put back, and so is the silence of a header being read for
+   * its definitions: this is the one time the file's own lines are read
+   * for what is wrong with them.
+   */
+  private writePart(part: Part) {
+    const including = {
+      path: this.path,
+      conditionals: this.conditionals,
+      inBlockComment: this.inBlockComment,
+      commentAt: this.commentAt,
+      literalContinues: this.literalContinues,
+      expansions: this.expansions,
+      at: this.at,
+      silent: this.silent,
+      linesBefore: this.linesBefore,
+    };
+    part.out = [];
+    this.path = part.path;
+    this.linesBefore = part.from;
+    this.conditionals = [];
+    this.inBlockComment = false;
+    this.literalContinues = false;
+    this.expansions = part.expansions;
+    this.silent = 0;
+    this.writing.add(part.key);
+    this.runFile(this.lines, part.from, part.to, part.out);
+    this.writing.delete(part.key);
+    ({
+      path: this.path,
+      conditionals: this.conditionals,
+      inBlockComment: this.inBlockComment,
+      commentAt: this.commentAt,
+      literalContinues: this.literalContinues,
+      expansions: this.expansions,
+      at: this.at,
+      silent: this.silent,
+      linesBefore: this.linesBefore,
+    } = including);
   }
 
   /**
@@ -551,7 +654,7 @@ class Preprocessor {
       return [];
     }
     this.files = files;
-    this.ownPaths = new Set();
+    this.parts = [];
     this.path = own.path;
     this.current = { path: own.path, via: [], kept: new Map() };
     this.readings = [this.current];
@@ -997,15 +1100,25 @@ class Preprocessor {
   }
 
   /**
-   * What a header of the program's defines, read where it is included -
-   * for a text that does not contain it. The composed program has every
-   * file in it already, headers first, and reads none twice; a file checked
-   * on its own has only itself, and used to be read as if its headers
-   * defined nothing. `#ifndef LIMIT` then kept an `#error` that the header's
-   * `#define LIMIT` is there to prevent, and the tab said so.
+   * A file of the program's, read where it is included.
    *
-   * Only the definitions are taken. Nothing the header contains is written
-   * out, marked or reported: it has a tab and a check of its own.
+   * The composed program has every file in it once. The first `#include`
+   * of one that nothing has read yet is where it is written out
+   * (`writePart`): with the macros defined by then, as a compiler reads it,
+   * although the text holds it further up.
+   *
+   * Every other reading takes only the definitions - of a file the text
+   * holds that is written out already, by this unit or by one before it,
+   * and of a file the text does not hold: a file checked on its own has
+   * only itself, and used to be read as if its headers defined nothing.
+   * `#ifndef LIMIT` then kept an `#error` that the header's `#define LIMIT`
+   * is there to prevent, and the tab said so. Nothing the header contains
+   * is written out, marked or reported in such a reading: it has a tab and
+   * a check of its own, and in the composed program it is there already.
+   * An include guard keeps the second reading in one unit out, and a unit
+   * that starts from nothing gets the header's macros as it would define
+   * them: `LOG` does nothing in a `shelf.c` that does not define `DEBUG`,
+   * whatever `main.c` made of it.
    *
    * In a trace (`trace`) no file is part of the text, so every `#include`
    * of one of the program's comes here, and each is a reading of its own:
@@ -1014,12 +1127,25 @@ class Preprocessor {
   private readHeader(file: PreprocessorFile, lineNumber: number) {
     const path = normalizedPath(file.path);
     if (
-      this.ownPaths.has(path) ||
+      this.writing.has(path) ||
       this.reading.has(path) ||
       this.once.has(path) ||
       (this.readings !== null && this.readings.length >= READING_LIMIT)
     ) {
       return;
+    }
+    const part = this.parts.find((candidate) => candidate.key === path);
+    if (typeof part !== 'undefined') {
+      if (part.out === null) {
+        this.writePart(part);
+        return;
+      }
+      // A header without a guard that every other includes twice would be
+      // read without end; what is defined by then is what there is.
+      if (this.rereadings >= READING_LIMIT) {
+        return;
+      }
+      this.rereadings += 1;
     }
     // Everything that is about the including file's own lines is put aside
     // and put back; the macros are what the header is read for.
@@ -1032,6 +1158,7 @@ class Preprocessor {
       expansions: this.expansions,
       at: this.at,
       current: this.current,
+      linesBefore: this.linesBefore,
     };
     if (this.readings !== null) {
       this.via.push({ path: this.path, line: lineNumber });
@@ -1049,8 +1176,17 @@ class Preprocessor {
     this.expansions = [];
     this.reading.add(path);
     this.silent += 1;
-    const lines = file.text.split('\n');
-    this.runFile(lines, 0, lines.length, []);
+    this.linesBefore = part?.from ?? 0;
+    if (typeof part === 'undefined') {
+      this.foreign += 1;
+      const lines = file.text.split('\n');
+      this.runFile(lines, 0, lines.length, []);
+      this.foreign -= 1;
+    } else {
+      // Its own lines of the text, so a macro it defines is defined on a
+      // line the editor can show.
+      this.runFile(this.lines, part.from, part.to, []);
+    }
     this.silent -= 1;
     this.reading.delete(path);
     ({
@@ -1062,6 +1198,7 @@ class Preprocessor {
       expansions: this.expansions,
       at: this.at,
       current: this.current,
+      linesBefore: this.linesBefore,
     } = including);
     if (this.readings !== null) {
       this.via.pop();
@@ -1083,7 +1220,7 @@ class Preprocessor {
       this.macros.set('assert', {
         params: ['ignore'],
         variadic: false,
-        definedAt: this.reading.size > 0 ? undefined : lineNumber,
+        definedAt: this.foreign > 0 ? undefined : lineNumber,
         body: '((void)0)',
       });
     } else {
@@ -1227,8 +1364,8 @@ class Preprocessor {
     const macro: Macro = {
       params,
       variadic,
-      // A line of a header being read is not a line of this text.
-      definedAt: this.reading.size > 0 ? undefined : lineNumber,
+      // A line of a header the text does not hold is not a line of it.
+      definedAt: this.foreign > 0 ? undefined : lineNumber,
       body,
       ...(typeof variadicName === 'undefined' ? {} : { variadicName }),
     };
@@ -1474,7 +1611,7 @@ class Preprocessor {
     active: Set<string>
   ): { text: string; next: number; replacement?: string } | 'unclosed' | null {
     if (name === '__LINE__') {
-      return { text: String(lineNumber), next: after };
+      return { text: String(lineNumber - this.linesBefore), next: after };
     }
     if (name === '__DATE__' || name === '__TIME__') {
       return { text: buildTimeLiteral(name, new Date()), next: after };
